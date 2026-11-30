@@ -212,9 +212,11 @@ to the mailer in the background (H5), and redirect to the waiting page.
 Whether the address has an account, and whether it is disabled, decides only
 what the background task sends; the response is the same.
 
-**Endpoints**, all in the apex-only group. `SAME_ORIGIN_FORMS` gains
-`/login/email` (exact) and `/login/email/` (prefix), so every POST below is
-behind the same-origin check.
+**Endpoints**, all in the apex-only group. `SAME_ORIGIN_FORMS` lists
+every POST below by its exact path (`/login/email`, `/login/email/code`,
+`…/resend`, `…/link`, `…/finish`, `…/claim`), so each is behind the
+same-origin check; exact rather than a prefix because `ui_invariants` matches
+a literal form action against exact entries only.
 
 | Endpoint | Caller | Behaviour |
 |---|---|---|
@@ -228,6 +230,18 @@ behind the same-origin check.
 
 A confirmed row cannot be confirmed again, and a finished one is never
 finished again, so a reused link always lands on the expired page.
+
+**Finishing claims the row first.** Provisioning a new account takes
+seconds, and during them the waiting tab's poll would otherwise see
+`confirmed` and start a second finish. So every path that logs in or creates
+claims the row in one statement before doing the work (`finished_at` set
+where the row is confirmed and unfinished); a same-browser link confirm and a
+right code take a pending row straight to claimed in one statement. A claimed
+row reads `finished`, and any other finish gets the "finished elsewhere"
+page. If the work after a claim fails, the claim is released so the row can
+be retried until it expires; the email is NULLed only after the login
+succeeds. The unverified-account step (H4) renders without claiming; its
+answer claims.
 
 ### H4. Finishing: an account for the email
 
@@ -540,18 +554,23 @@ Taken in review, for the operator to confirm:
 
 ## Testing
 
-All in a new `server/tests/email_login.rs` on the existing testcontainers
-harness, with the capturing mailer on `AppState`.
+In `server/tests/email_login.rs` on the existing testcontainers harness,
+with the capturing mailer on `AppState`; the contract test has its own file,
+`server/tests/email_login_contract.rs`, so it scripts the client without
+leaning on the flow tests' helpers.
 
 - **The contract.** A scripted client doing exactly what solid-site-session
   does: registration with its body; authorize with `login_hint`,
   `prompt=consent`, PKCE, `state`, `nonce`, `Sec-Fetch-Dest: document`; the
-  link and code from the captured email; confirm, finish, allow; the redirect
+  link and code from the captured email; confirm (once by the typed code,
+  once by the link from another browser with the number, then the waiting
+  tab's finish), allow; the redirect
   with `code`, `state`, `iss`; the code exchanged with a DPoP proof. It checks
   the ID token (`iss` equal to discovery's `issuer`, `aud`, `nonce`, an https
   `webid` whose profile has `solid:oidcIssuer` and `pim:storage`),
-  `token_type: DPoP`, refresh rotation and `invalid_grant` on reuse, the
-  `use_dpop_nonce` round trip, CORS on the token endpoint (preflight, allowed
+  `token_type: DPoP`, refresh rotation and `invalid_grant` on reuse, that
+  the token endpoint accepts a proof without a nonce (brolly's Solid endpoints
+  issue no DPoP nonces; the client handles them either way), CORS on the token endpoint (preflight, allowed
   and exposed headers), and discovery (`registration_endpoint`,
   `authorization_response_iss_parameter_supported`).
 - **The flow.**

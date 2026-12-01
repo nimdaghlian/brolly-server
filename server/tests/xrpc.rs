@@ -5169,3 +5169,251 @@ async fn without_an_appview_unimplemented_stays_501_and_a_dead_one_is_502() {
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
     assert_eq!(reply.json()["error"], "UpstreamFailure");
 }
+
+// --- validate and validationStatus on the wire (stage 4a, H6) --------------------
+
+async fn write(h: &Harness, cookie: &str, verb: &str, body: serde_json::Value) -> Reply {
+    post_json(
+        h,
+        &format!("/xrpc/com.atproto.repo.{verb}"),
+        body,
+        Some(cookie),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn validation_status_answers_on_every_write_verb() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let repo = format!("alice.{BASE}");
+
+    let r = write(
+        &h,
+        &cookie,
+        "createRecord",
+        json!({
+            "repo": repo, "collection": "app.bsky.feed.post", "record": post("hi"),
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["validationStatus"], "valid");
+
+    let r = write(
+        &h,
+        &cookie,
+        "createRecord",
+        json!({
+            "repo": repo, "collection": "com.example.thing", "record": {"x": 1},
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["validationStatus"], "unknown");
+
+    let r = write(
+        &h,
+        &cookie,
+        "putRecord",
+        json!({
+            "repo": repo, "collection": "app.bsky.feed.post", "rkey": tid(1), "record": post("put"),
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["validationStatus"], "valid");
+    let head = r.json()["commit"]["cid"].as_str().unwrap().to_string();
+    let cid = r.json()["cid"].as_str().unwrap().to_string();
+
+    let r = write(&h, &cookie, "swapRecord", json!({
+        "repo": repo, "collection": "app.bsky.feed.post", "rkey": tid(1), "record": post("swap"),
+        "swapRecord": cid, "swapCommit": head,
+    }))
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["validationStatus"], "valid");
+    let head = r.json()["commit"]["cid"].as_str().unwrap().to_string();
+
+    let r = write(
+        &h,
+        &cookie,
+        "swapCommit",
+        json!({
+            "repo": repo, "collection": "app.bsky.feed.post", "rkey": tid(2), "record": post("sc"),
+            "commitCid": head,
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["validationStatus"], "valid");
+}
+
+#[tokio::test]
+async fn validate_follows_decision_es_table_on_create_record() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let repo = format!("alice.{BASE}");
+    let bad = json!({"$type": "app.bsky.feed.post", "text": "no date"});
+
+    // Known and invalid: refused whatever validate says — false included.
+    for validate in [json!(null), json!(true), json!(false)] {
+        let mut body = json!({"repo": repo, "collection": "app.bsky.feed.post", "record": bad});
+        if !validate.is_null() {
+            body["validate"] = validate.clone();
+        }
+        let r = write(&h, &cookie, "createRecord", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "validate {validate}");
+        assert_eq!(r.json()["error"], "InvalidRequest");
+        assert_eq!(
+            r.json()["message"],
+            "Invalid app.bsky.feed.post record: record must have the property \"createdAt\""
+        );
+    }
+
+    // Unknown: accepted unless validate is true.
+    let r = write(
+        &h,
+        &cookie,
+        "createRecord",
+        json!({
+            "repo": repo, "collection": "com.example.thing", "record": {"x": 1}, "validate": true,
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(
+        r.json()["message"],
+        "Unknown lexicon type: com.example.thing"
+    );
+    let r = write(
+        &h,
+        &cookie,
+        "createRecord",
+        json!({
+            "repo": repo, "collection": "com.example.thing", "record": {"x": 1}, "validate": false,
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["validationStatus"], "unknown");
+}
+
+#[tokio::test]
+async fn a_profile_needs_its_self_key() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let repo = format!("alice.{BASE}");
+    let profile = json!({"$type": "app.bsky.actor.profile", "displayName": "Alice"});
+
+    let r = write(
+        &h,
+        &cookie,
+        "createRecord",
+        json!({
+            "repo": repo, "collection": "app.bsky.actor.profile", "record": profile,
+        }),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "an rkey-less profile must not land under a TID"
+    );
+
+    let r = write(
+        &h,
+        &cookie,
+        "createRecord",
+        json!({
+            "repo": repo, "collection": "app.bsky.actor.profile", "rkey": "self", "record": profile,
+        }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+#[tokio::test]
+async fn apply_writes_results_carry_their_union_type() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let repo = format!("alice.{BASE}");
+    for (n, text) in [(1, "old"), (2, "doomed")] {
+        let r = write(&h, &cookie, "createRecord", json!({
+            "repo": repo, "collection": "app.bsky.feed.post", "rkey": tid(n), "record": post(text),
+        }))
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+
+    let r = write(&h, &cookie, "applyWrites", json!({
+        "repo": repo,
+        "writes": [
+            {"$type": "com.atproto.repo.applyWrites#create", "collection": "app.bsky.feed.post", "rkey": tid(3), "value": post("new")},
+            {"$type": "com.atproto.repo.applyWrites#update", "collection": "app.bsky.feed.post", "rkey": tid(1), "value": post("changed")},
+            {"$type": "com.atproto.repo.applyWrites#create", "collection": "com.example.thing", "value": {"x": 1}},
+            {"$type": "com.atproto.repo.applyWrites#delete", "collection": "app.bsky.feed.post", "rkey": tid(2)},
+        ],
+    }))
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let results = r.json()["results"].as_array().unwrap().clone();
+    assert_eq!(
+        results[0]["$type"],
+        "com.atproto.repo.applyWrites#createResult"
+    );
+    assert_eq!(results[0]["validationStatus"], "valid");
+    assert!(results[0]["uri"].is_string() && results[0]["cid"].is_string());
+    assert_eq!(
+        results[1]["$type"],
+        "com.atproto.repo.applyWrites#updateResult"
+    );
+    assert_eq!(results[1]["validationStatus"], "valid");
+    assert_eq!(results[2]["validationStatus"], "unknown");
+    assert_eq!(
+        results[3],
+        json!({"$type": "com.atproto.repo.applyWrites#deleteResult"})
+    );
+}
+
+#[tokio::test]
+async fn one_invalid_write_refuses_its_batch_even_with_validate_false() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let repo = format!("alice.{BASE}");
+    let before = commits(&h.db.pool).await.len();
+    let r = write(&h, &cookie, "applyWrites", json!({
+        "repo": repo,
+        "validate": false,
+        "writes": [
+            {"$type": "com.atproto.repo.applyWrites#create", "collection": "app.bsky.feed.post", "value": post("fine")},
+            {"$type": "com.atproto.repo.applyWrites#create", "collection": "app.bsky.feed.post", "value": {"text": "no date"}},
+        ],
+    }))
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(commits(&h.db.pool).await.len(), before, "nothing committed");
+}
+
+#[tokio::test]
+async fn apply_writes_follows_decision_es_table_for_unknown_lexicons() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let repo = format!("alice.{BASE}");
+    let batch = |validate: bool| {
+        json!({
+            "repo": repo,
+            "validate": validate,
+            "writes": [{"$type": "com.atproto.repo.applyWrites#create", "collection": "com.example.thing", "value": {"x": 1}}],
+        })
+    };
+    let r = write(&h, &cookie, "applyWrites", batch(true)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(
+        r.json()["message"],
+        "Unknown lexicon type: com.example.thing"
+    );
+    let r = write(&h, &cookie, "applyWrites", batch(false)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["results"][0]["validationStatus"], "unknown");
+}

@@ -1461,6 +1461,9 @@ struct CreateRecord {
     rkey: Option<String>,
     record: Value,
     swap_commit: Option<String>,
+    /// The lexicons' `validate`: true refuses an unknown lexicon; absent or
+    /// false still validates a known one (stage 4a, Decision E).
+    validate: Option<bool>,
 }
 
 /// `com.atproto.repo.createRecord`.
@@ -1511,7 +1514,7 @@ async fn create_record(
         &input.collection,
         input.rkey.as_deref(),
         &input.record,
-        brolly_atproto::record::Validate::Optimistic,
+        brolly_atproto::record::Validate::from_param(input.validate),
     ) {
         Ok(write) => write,
         Err(e) => return private(write_refused(e)),
@@ -1550,6 +1553,7 @@ fn write_response(state: &AppState, user: &User, landed: &Landed) -> Response {
     Json(json!({
         "uri": ingest::at_uri(&did_of(user, state), collection, rkey),
         "cid": op.record_cid.map(|cid| cid.to_string()),
+        "validationStatus": op.status.map(|s| s.as_str()),
         "commit": {
             "cid": applied.commit.to_string(),
             "rev": applied.rev.as_str(),
@@ -1583,6 +1587,9 @@ struct PutRecord {
     #[serde(default, deserialize_with = "double_option")]
     swap_record: Option<Option<String>>,
     swap_commit: Option<String>,
+    /// The lexicons' `validate`: true refuses an unknown lexicon; absent or
+    /// false still validates a known one (stage 4a, Decision E).
+    validate: Option<bool>,
 }
 
 /// `com.atproto.repo.putRecord`: upsert, as the lexicon defines it — absent
@@ -1633,7 +1640,7 @@ async fn put_record(
         &input.rkey,
         &input.record,
         swap,
-        brolly_atproto::record::Validate::Optimistic,
+        brolly_atproto::record::Validate::from_param(input.validate),
     ) {
         Ok(write) => write,
         Err(e) => return private(write_refused(e)),
@@ -1663,6 +1670,9 @@ struct SwapRecord {
     swap_record: Option<Option<String>>,
     /// Required: the head must be exactly this commit (1, B).
     swap_commit: Option<String>,
+    /// The lexicons' `validate`: true refuses an unknown lexicon; absent or
+    /// false still validates a known one (stage 4a, Decision E).
+    validate: Option<bool>,
 }
 
 /// `com.atproto.repo.swapRecord` — brolly's strict route over the same
@@ -1720,7 +1730,7 @@ async fn swap_record(
         &input.rkey,
         &input.record,
         swap,
-        brolly_atproto::record::Validate::Optimistic,
+        brolly_atproto::record::Validate::from_param(input.validate),
     ) {
         Ok(write) => write,
         Err(e) => return private(write_refused(e)),
@@ -1743,6 +1753,9 @@ struct SwapCommit {
     record: Value,
     /// Required: the head must be exactly this commit (1, B).
     commit_cid: String,
+    /// The lexicons' `validate`: true refuses an unknown lexicon; absent or
+    /// false still validates a known one (stage 4a, Decision E).
+    validate: Option<bool>,
 }
 
 /// `com.atproto.repo.swapCommit` — a write against the head *only if* the
@@ -1790,7 +1803,7 @@ async fn swap_commit(
         &input.rkey,
         &input.record,
         brolly_atproto::repo::RecordSwap::Any,
-        brolly_atproto::record::Validate::Optimistic,
+        brolly_atproto::record::Validate::from_param(input.validate),
     ) {
         Ok(write) => write,
         Err(e) => return private(write_refused(e)),
@@ -1835,6 +1848,8 @@ struct ApplyWrites {
     repo: Option<String>,
     writes: Vec<ApplyWrite>,
     swap_commit: Option<String>,
+    /// The lexicons' `validate`, for the whole batch (stage 4a, Decision E).
+    validate: Option<bool>,
 }
 
 /// `com.atproto.repo.applyWrites`: a batch applied in **one commit** — one MST
@@ -1897,7 +1912,7 @@ async fn apply_writes(
                 collection,
                 rkey.as_deref(),
                 value,
-                brolly_atproto::record::Validate::Optimistic,
+                brolly_atproto::record::Validate::from_param(input.validate),
             ),
             ApplyWrite::Update {
                 collection,
@@ -1907,7 +1922,7 @@ async fn apply_writes(
                 collection,
                 rkey,
                 value,
-                brolly_atproto::record::Validate::Optimistic,
+                brolly_atproto::record::Validate::from_param(input.validate),
             ),
             ApplyWrite::Delete { collection, rkey } => {
                 brolly_atproto::repo::PlannedWrite::delete(collection, rkey)
@@ -1928,18 +1943,30 @@ async fn apply_writes(
         Err(response) => return private(response),
     };
 
-    // One result per write, in order: the uri and cid it landed at.
+    // One result per write, in order, in the lexicon's union (H6, Decision G).
     let did = did_of(&user, &state);
     let results: Vec<Value> = landed
         .applied
         .ops
         .iter()
-        .map(|op| match op.path.split_once('/') {
-            Some((collection, rkey)) => json!({
-                "uri": ingest::at_uri(&did, collection, rkey),
+        .map(|op| {
+            let kind = match op.action {
+                brolly_atproto::firehose::Action::Create => "createResult",
+                brolly_atproto::firehose::Action::Update => "updateResult",
+                brolly_atproto::firehose::Action::Delete => {
+                    return json!({"$type": "com.atproto.repo.applyWrites#deleteResult"});
+                }
+            };
+            let uri = op
+                .path
+                .split_once('/')
+                .map(|(collection, rkey)| ingest::at_uri(&did, collection, rkey));
+            json!({
+                "$type": format!("com.atproto.repo.applyWrites#{kind}"),
+                "uri": uri,
                 "cid": op.record_cid.map(|cid| cid.to_string()),
-            }),
-            None => json!({}),
+                "validationStatus": op.status.map(|s| s.as_str()),
+            })
         })
         .collect();
     private(

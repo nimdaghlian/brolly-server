@@ -524,11 +524,45 @@ pub async fn agent_account(
     let email = form.email.trim();
     let email = (!email.is_empty()).then_some(email);
 
-    if let Err(reason) = crate::auth::validate_username(handle) {
-        return refused(&state, handle, "", reason).await;
+    match create_agent_account(&state, handle, email).await {
+        Ok((_user, password)) => {
+            tracing::info!(admin = %admin.username, handle, "service account created from the console");
+            match agents_page(&state, Some(password), None, None).await {
+                Ok(page) => uncached(page, StatusCode::OK),
+                Err(()) => server_error(),
+            }
+        }
+        Err(AgentAccountError::Handle(reason)) => refused(&state, handle, "", reason).await,
+        Err(AgentAccountError::Account(e)) => refused(&state, handle, "", &e.to_string()).await,
     }
+}
+
+/// Why an agent's service account was not created.
+#[derive(Debug)]
+pub enum AgentAccountError {
+    /// The handle failed `validate_username`; the reason is the member-facing
+    /// sentence.
+    Handle(&'static str),
+    /// Provisioning refused it: the handle or email is taken, or the
+    /// database or the pod failed.
+    Account(crate::provision::AccountError),
+}
+
+/// An agent's service account (ADR 0021), as the console's
+/// `POST /admin/agents/account` and the service API's `POST
+/// /internal/v1/agents` (ADR 0023) both create it: the instance's username
+/// rules (not the front end's reserved list), `provision::account` with a
+/// generated password and the member role, and the identity event on the
+/// live channel. The password is returned for the caller to show once, or
+/// to drop.
+pub async fn create_agent_account(
+    state: &AppState,
+    handle: &str,
+    email: Option<&str>,
+) -> Result<(db::User, String), AgentAccountError> {
+    crate::auth::validate_username(handle).map_err(AgentAccountError::Handle)?;
     let password = db::generate_secret();
-    match crate::provision::account(
+    let (user, event) = crate::provision::account(
         &state.pool,
         &state.stores,
         handle,
@@ -539,21 +573,13 @@ pub async fn agent_account(
         state.plc_client.as_ref(),
     )
     .await
-    {
-        Ok((_user, event)) => {
-            if let Some(event) = event {
-                let _ = state
-                    .commits
-                    .send(brolly_atproto::firehose::Event::Identity(event));
-            }
-            tracing::info!(admin = %admin.username, handle, "service account created from the console");
-            match agents_page(&state, Some(password), None, None).await {
-                Ok(page) => uncached(page, StatusCode::OK),
-                Err(()) => server_error(),
-            }
-        }
-        Err(e) => refused(&state, handle, "", &e.to_string()).await,
+    .map_err(AgentAccountError::Account)?;
+    if let Some(event) = event {
+        let _ = state
+            .commits
+            .send(brolly_atproto::firehose::Event::Identity(event));
     }
+    Ok((user, password))
 }
 
 #[derive(Deserialize)]

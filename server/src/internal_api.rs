@@ -1,6 +1,7 @@
 //! The service API: what an app in front of the instance (`FrontEnd`) needs
 //! to run the account lifecycle — create, check a username, find by WebID,
-//! check a password, delete.
+//! check a password, delete — and to provision an agent's WebID for the
+//! `client_credentials` grant (ADR 0023).
 //!
 //! Under `/internal/v1/`, not `/api/`, which the Mastodon catch-all owns.
 //! Apex-only (ADR 0009), and mounted only when `BROLLY_SERVICE_TOKEN` is set.
@@ -23,10 +24,14 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::AppState;
+use crate::admin::{AgentAccountError, create_agent_account};
 use crate::auth::{
     Admission, RegistrationError, create_member, is_reserved_username, validate_username,
 };
+use crate::provision::AccountError;
 use crate::ratelimit::{Gate, too_many};
+use crate::solid_oidc::{LinkError, verify_webid};
+use brolly_solid::oidc::store as solid_store;
 
 /// How long a reset link works, and how soon another can be minted.
 const RESET_TTL: time::Duration = time::Duration::hours(1);
@@ -49,6 +54,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(username_availability),
         )
         .route("/internal/v1/password-resets", post(issue_password_reset))
+        .route("/internal/v1/agents", post(create_agent))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_service,
@@ -342,5 +348,150 @@ async fn issue_password_reset(
             tracing::error!(error = %e, user = %user.id, "minting a reset link failed");
             server_error()
         }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct NewAgent {
+    username: String,
+    #[serde(rename = "webId")]
+    web_id: String,
+}
+
+/// `POST /internal/v1/agents` (ADR 0023)
+///
+/// The console's three agent steps in one call: the service account, the
+/// WebID's link, and a credential pair. Each is the console's own function —
+/// `create_agent_account`, `verify_webid` and the link write `link_webid`
+/// makes, `issue_client_credentials` — so the two surfaces cannot disagree
+/// about what an agent is. The secret rides this response once and never a
+/// log line; every answer is `no-store`, as the console's are.
+async fn create_agent(
+    State(state): State<AppState>,
+    body: Result<Json<NewAgent>, JsonRejection>,
+) -> Response {
+    let mut response = provision_agent(&state, body).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(header::PRAGMA, header::HeaderValue::from_static("no-cache"));
+    response
+}
+
+async fn provision_agent(
+    state: &AppState,
+    body: Result<Json<NewAgent>, JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return unreadable(rejection),
+    };
+    let username = body.username.trim();
+    let web_id = body.web_id.trim();
+
+    // Everything that can refuse without the network or a write, first.
+    if let Err(reason) = validate_username(username) {
+        return validation("username", reason);
+    }
+    match db::find_by_username(&state.pool, username).await {
+        Ok(Some(_)) => return conflict("username_taken"),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "username lookup failed before an agent");
+            return server_error();
+        }
+    }
+    match solid_store::webid_link_owner(&state.pool, web_id).await {
+        Ok(Some(_)) => return conflict("webid_linked"),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "link lookup failed before an agent");
+            return server_error();
+        }
+    }
+
+    // The WebID vouches for this issuer before any account exists, so a
+    // refusal leaves nothing behind.
+    match verify_webid(state.webid_documents.as_ref(), &state.base_domain, web_id).await {
+        Ok(()) => {}
+        Err(e @ (LinkError::NotAnHttpsUrl | LinkError::LocalWebid)) => {
+            return validation("webId", &e.to_string());
+        }
+        Err(e @ (LinkError::Dereference(_) | LinkError::NotOurIssuer)) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "error": "webid_unverified", "reason": e.to_string() })),
+            )
+                .into_response();
+        }
+        Err(LinkError::Db(e)) => {
+            tracing::error!(error = %e, "verifying a WebID touched the database and failed");
+            return server_error();
+        }
+    }
+
+    let user = match create_agent_account(state, username, None).await {
+        Ok((user, _password)) => user,
+        Err(AgentAccountError::Handle(reason)) => return validation("username", reason),
+        Err(AgentAccountError::Account(AccountError::UsernameTaken)) => {
+            return conflict("username_taken");
+        }
+        Err(AgentAccountError::Account(e)) => {
+            tracing::error!(error = %e, "an agent's account could not be created");
+            return server_error();
+        }
+    };
+
+    // From here a refusal undoes the account, so a retry starts clean.
+    match solid_store::link_webid(&state.pool, user.id, web_id).await {
+        Ok(solid_store::Linked::Now | solid_store::Linked::Already) => {}
+        Ok(solid_store::Linked::AnotherAccount) => {
+            undo(state, &user).await;
+            return conflict("webid_linked");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "an agent's WebID could not be linked");
+            undo(state, &user).await;
+            return server_error();
+        }
+    }
+    match solid_store::issue_client_credentials(&state.pool, web_id).await {
+        Ok((client_id, client_secret)) => {
+            // The id is public; the secret never rides a log line.
+            tracing::info!(
+                username,
+                webid = web_id,
+                credential = %client_id,
+                "agent provisioned by the service"
+            );
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "username": user.username,
+                    "webId": web_id,
+                    "clientId": client_id,
+                    "clientSecret": client_secret,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "an agent's credentials could not be minted");
+            undo(state, &user).await;
+            server_error()
+        }
+    }
+}
+
+/// Remove an agent account this call created, after a later step failed.
+/// The link and any credentials cascade with it.
+async fn undo(state: &AppState, user: &User) {
+    if crate::provision::delete_account(&state.pool, &state.stores, &state.commits, user)
+        .await
+        .is_err()
+    {
+        tracing::error!(user = %user.id, "an agent account was left behind by a failed provisioning");
     }
 }

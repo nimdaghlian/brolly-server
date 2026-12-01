@@ -1074,16 +1074,18 @@ async fn client_credentials_grant(
 // a WebID, the WebID must be linked to an account, and before it is linked,
 // it must vouch for this issuer — `solid:oidcIssuer`, dereferenced from the
 // WebID's own document, the same binding the remote verification path
-// (spec 6, H5) reads on every foreign token. Linking is the operator's act
-// (`brolly-admin link-webid`): there is no HTTP surface, because there is
-// no session an agent WebID could log in with — that being the whole reason
-// the grant exists.
+// (spec 6, H5) reads on every foreign token. Linking is never the agent's
+// own act — there is no session an agent WebID could log in with, that being
+// the whole reason the grant exists. The operator links from the console or
+// the CLI (ADR 0021), the service API's holder through `POST
+// /internal/v1/agents` (ADR 0023).
 
 /// Why a WebID was not linked to an account.
 #[derive(Debug)]
 pub enum LinkError {
     /// Not a URL, or not an `https` one: the dereference rides the same
-    /// hardened, HTTPS-only transport a Client ID Document does.
+    /// hardened, HTTPS-only transport a Client ID Document does. (`http` is
+    /// let through only by the development WebID fetcher, ADR 0023.)
     NotAnHttpsUrl,
     /// A WebID this instance hosts — a member's, or the instance's own.
     /// These are their owners' by construction: their profile documents are

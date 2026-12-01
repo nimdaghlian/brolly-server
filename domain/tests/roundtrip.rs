@@ -9,9 +9,10 @@
 //! unrelated ATProtocol lexicons.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use brolly_domain::faithful::{decode, encode};
+use brolly_domain::faithful::{FaithfulError, decode, encode};
 use brolly_domain::iri::canonicalize_quad;
-use oxrdf::NamedNode;
+use brolly_domain::syntax::{self, ReadFormat, WriteFormat};
+use oxrdf::{Literal, NamedNode, Quad};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -27,6 +28,123 @@ fn round_trip(record: &Value, lexicon: &str) -> Value {
     // Storage canonicalizes on the way in; the round trip must survive it.
     let quads: Vec<_> = quads.iter().map(canonicalize_quad).collect();
     decode(&quads, &subject).expect("decode")
+}
+
+const SUBJECT: &str = "https://alice.brolly.id/records/1";
+
+/// Encode, then serialize as a client GETting the resource receives it,
+/// parse that as the client would, and decode (stage 4b, H0). The in-memory
+/// round trip never meets a serializer, so it cannot catch a predicate that
+/// is not an IRI.
+fn round_trip_served(record: &Value, lexicon: &str, write: WriteFormat, read: ReadFormat) -> Value {
+    let subject = node(SUBJECT);
+    let quads: Vec<_> = encode(record, &subject, &subject, lexicon)
+        .expect("encode")
+        .iter()
+        .map(canonicalize_quad)
+        .collect();
+    let bytes = syntax::serialize(&quads, write).expect("serialize");
+    let parsed = syntax::parse(&bytes, read, SUBJECT)
+        .unwrap_or_else(|e| panic!("{e}\n{}", String::from_utf8_lossy(&bytes)));
+    decode(&parsed, &subject).expect("decode")
+}
+
+/// A field name built to close the predicate's IRI and write a triple of its
+/// own, on the member's origin, if it were written verbatim.
+const INJECTION: &str = "x> <https://evil.example/p> \"injected\" .\n\
+                         <https://alice.brolly.id/records/1> <at://com.example.thing#y";
+
+#[test]
+fn keys_a_property_test_will_not_reliably_draw_survive_turtle_and_nquads() {
+    let mut fields = Map::new();
+    for (i, key) in [
+        "\u{85}",
+        "\u{E000}",
+        "\u{FDD0}",
+        "\u{FFFE}",
+        "line\nbreak",
+        "a#b#c",
+        "100%",
+        "x>y",
+        "a b",
+        "é",
+        "",
+        INJECTION,
+    ]
+    .iter()
+    .enumerate()
+    {
+        fields.insert((*key).to_string(), Value::from(i as i64));
+    }
+    let record = Value::Object(fields);
+    for (write, read) in [
+        (WriteFormat::Turtle, ReadFormat::Turtle),
+        (WriteFormat::NQuads, ReadFormat::NQuads),
+    ] {
+        assert_eq!(
+            round_trip_served(&record, "com.example.thing", write, read),
+            record,
+            "{write:?}"
+        );
+    }
+}
+
+#[test]
+fn a_crafted_key_serves_as_exactly_its_own_triples() {
+    let mut fields = Map::new();
+    fields.insert(INJECTION.to_string(), json!("v"));
+    let subject = node(SUBJECT);
+    let quads = encode(
+        &Value::Object(fields),
+        &subject,
+        &subject,
+        "com.example.thing",
+    )
+    .unwrap();
+    let bytes = syntax::serialize(&quads, WriteFormat::Turtle).unwrap();
+    let parsed = syntax::parse(&bytes, ReadFormat::Turtle, SUBJECT).unwrap();
+    assert_eq!(
+        parsed.len(),
+        quads.len(),
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        parsed
+            .iter()
+            .all(|q| q.predicate.as_str() != "https://evil.example/p")
+    );
+}
+
+#[test]
+fn a_broken_escape_fails_the_decode_and_a_foreign_predicate_does_not() {
+    let subject = node(SUBJECT);
+    let mut quads = encode(
+        &json!({"text": "hi"}),
+        &subject,
+        &subject,
+        "com.example.thing",
+    )
+    .unwrap();
+    // A Solid edit adding an unrelated triple is skipped, as before…
+    quads.push(Quad::new(
+        subject.clone(),
+        node("https://example.org/p"),
+        Literal::new_simple_literal("x"),
+        subject.clone(),
+    ));
+    assert_eq!(decode(&quads, &subject).unwrap(), json!({"text": "hi"}));
+    // …but a field predicate whose escape is broken is refused (H0).
+    quads.push(Quad::new(
+        subject.clone(),
+        node("at://com.example.thing#%zz"),
+        Literal::new_simple_literal("x"),
+        subject.clone(),
+    ));
+    assert!(matches!(
+        decode(&quads, &subject),
+        Err(FaithfulError::Malformed(_))
+    ));
 }
 
 #[test]
@@ -149,7 +267,7 @@ fn arb_json() -> impl Strategy<Value = Value> {
     leaf.prop_recursive(4, 24, 4, |inner| {
         prop_oneof![
             prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
-            prop::collection::hash_map("[a-z][a-zA-Z0-9]{0,8}", inner, 0..4)
+            prop::collection::hash_map(any::<String>(), inner, 0..4)
                 .prop_map(|m| Value::Object(m.into_iter().collect::<Map<_, _>>())),
         ]
     })
@@ -160,9 +278,20 @@ proptest! {
 
     #[test]
     fn any_json_object_round_trips(fields in prop::collection::hash_map(
-        "[a-z][a-zA-Z0-9]{0,8}", arb_json(), 0..6
+        any::<String>(), arb_json(), 0..6
     )) {
+        // Keys drawn from arbitrary strings (H0): the data model allows any
+        // string key, so the faithful layer must carry every one — in memory,
+        // and through each syntax a client can fetch the resource in.
         let record = Value::Object(fields.into_iter().collect::<Map<_, _>>());
-        prop_assert_eq!(round_trip(&record, "test.property"), record);
+        prop_assert_eq!(round_trip(&record, "test.property"), record.clone());
+        prop_assert_eq!(
+            round_trip_served(&record, "test.property", WriteFormat::Turtle, ReadFormat::Turtle),
+            record.clone()
+        );
+        prop_assert_eq!(
+            round_trip_served(&record, "test.property", WriteFormat::NQuads, ReadFormat::NQuads),
+            record
+        );
     }
 }

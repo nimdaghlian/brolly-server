@@ -15,6 +15,7 @@
 //! | JSON | RDF |
 //! |---|---|
 //! | object | subject node, `rdf:type brolly:JsonObject`, one predicate per key |
+//! | object key | predicate `at://{lexicon}#{key}`, the key percent-escaped outside the ASCII `ipchar` set (H0) |
 //! | array | `rdf:List` (`rdf:first`/`rdf:rest`/`rdf:nil`) — preserves order |
 //! | string | plain literal (`xsd:string`) |
 //! | integer | `xsd:integer` |
@@ -195,12 +196,19 @@ fn decode_object(
             continue;
         }
         let Some((_, field)) = nsid::split(quad.predicate.as_str()) else {
+            // A field predicate whose escape is broken (stage 4b, H0) is not
+            // a record we can give back, so the decode fails — and the JSON
+            // form falls back to RDF. Any other predicate (a triple a Solid
+            // edit added) is not a field, and is skipped as always.
+            if nsid::is_field_predicate(quad.predicate.as_str()) {
+                return Err(FaithfulError::Malformed(format!(
+                    "{} does not name a field",
+                    quad.predicate.as_str()
+                )));
+            }
             continue;
         };
-        map.insert(
-            field.to_string(),
-            decode_term(quads, &quad.object, lexicon)?,
-        );
+        map.insert(field, decode_term(quads, &quad.object, lexicon)?);
     }
     Ok(Value::Object(map))
 }

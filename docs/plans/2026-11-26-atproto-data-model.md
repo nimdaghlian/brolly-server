@@ -14,7 +14,7 @@
 
 **Spec:** `docs/specs/2026-11-26-atproto-data-model-and-lexicons.md` — read it first; H-numbers and Decisions below refer to it. ADR 0022 is the principle behind it.
 
-**Scope of this plan:** chunks 1 and 2 of the spec. Chunks 3 (vendored lexicons and the validator) and 4 (the gate and the wire) are planned *after* chunk 1 records its result, because the spike decides whether chunk 3 adopts a crate or writes a validator. One deliberate reordering from the spec: the vendored lexicon tree and its refresh tool (H3) land in chunk 1, because the spike must validate against *our* vendored JSON (H4's bar, point 2). It is data only and changes no build.
+**Scope of this plan:** chunks 1 and 2 of the spec. Chunks 3 (vendored lexicons and the validator) and 4 (the gate and the wire) are planned *after* chunk 1 records its result, because the spike decides whether chunk 3 adopts a crate or writes a validator. One deliberate reordering from the spec: the vendored lexicon tree and its refresh tool (H3) land in chunk 1, because the spike must validate against *our* vendored JSON (H4's bar, point 2). It is data only and changes no build. Chunks 3–4 are planned in docs/plans/2026-11-27-atproto-lexicons-and-gate.md.
 
 **House rules that bite here:**
 - Library crates deny `unwrap`/`expect`/`panic`/`println!` (workspace clippy lints). Integration test files carry `#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` at the top; a library crate's in-file `mod tests` is covered by the crate-level `#![cfg_attr(test, allow(…))]` in its `lib.rs` (`adapters/atproto/src/lib.rs:7`) — do not add a second attribute.

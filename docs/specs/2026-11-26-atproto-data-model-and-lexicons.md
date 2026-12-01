@@ -11,7 +11,14 @@ not adopted (Decision D, `spikes/lexicon-validation/RESULT.md`). Chunk 2
 beyond the table below — blobs carry exactly their four fields with a
 32-byte digest, a `$link` must be the canonical CIDv1 base32 string (so it
 reads back byte-identical), and error paths are built only on error,
-JSON-Pointer escaped, with long keys and deep paths truncated. Drafted
+JSON-Pointer escaped, with long keys and deep paths truncated. Chunks 3
+and 4 landed 2026-11-27 to 2026-12-01: the lexicon registry and a written validator
+(held to the corpus and to atproto-interop-tests' lexicon suite and syntax
+vectors), and the gate on every write with validate/validationStatus and
+the applyWrites union. Part a is done. Divergences from the plan found in
+execution: the validator's refusal is typed (`lexicon::Refusal`), and a
+fault on our side that leaves a record unjudged — a broken lexicon, an
+unloaded tree — answers a logged 500 (`RepoError::Lexicon`), not a client's 400. Drafted
 2026-11-26; revised twice after adversarial reviews
 against the tree, the ATProto data-model and lexicon specs, and the
 reference PDS's `packages/pds/src/repo/prepare.ts`.
@@ -377,6 +384,10 @@ them rather than discover them:**
   accepting e.g. a datetime with no timezone. brolly holds the data model's
   strict datetime (H4), so some clients' records the bsky PDS accepts are
   refused here.
+- **A collection that names a vendored lexicon whose `main` is not a
+  record** (e.g. `com.atproto.repo.strongRef`) is refused under any
+  `validate`, as `Invalid {collection} record: {collection} is not a record
+  type`, rather than accepted as unknown.
 - `getRecord`, `listRecords` and the pod's faithful copy now say `$link` and
   `$bytes` for records with links or bytes. No front-end in this repo reads
   `ref`; any brolly front-end in another repo that does should read

@@ -379,17 +379,49 @@ fn record_doc(key: &str, properties: Value) -> Value {
 }
 
 #[test]
-fn an_unsupported_key_type_is_refused_by_name() {
-    for key in ["foo", "literal:"] {
-        let registry = with_doc(record_doc(key, serde_json::json!({}))).unwrap();
-        assert_eq!(
-            registry.check_key("com.example.t", "x"),
-            Err(Refusal::Key(format!(
-                "record key x is not allowed: unsupported key type {key}"
-            ))),
+fn a_key_outside_the_grammar_fails_the_load() {
+    // `tid`, `any`, `nsid`, or `literal:` and a valid record key — nothing
+    // else loads, so `check_key` never meets a key type it cannot read.
+    for key in [
+        "literal:",
+        "uuid",
+        "foo",
+        "TID",
+        "literal:..",
+        "literal:a/b",
+    ] {
+        let err = with_doc(record_doc(key, serde_json::json!({}))).unwrap_err();
+        assert!(
+            err.to_string().contains("com.example.t#main"),
+            "{key}: {err}"
+        );
+    }
+    for key in ["tid", "any", "nsid", "literal:self", "literal:a.b-c"] {
+        assert!(
+            with_doc(record_doc(key, serde_json::json!({}))).is_ok(),
             "{key}"
         );
     }
+}
+
+#[test]
+fn a_minted_tid_satisfies_only_tid_and_any_keys() {
+    let registry = lexicon::vendored().unwrap();
+    assert_eq!(registry.mintable("app.bsky.feed.post"), Ok(()));
+    assert_eq!(registry.mintable("com.example.nobody"), Ok(()));
+    assert_eq!(
+        registry.mintable("app.bsky.actor.profile"),
+        Err(Refusal::Key(
+            "app.bsky.actor.profile needs rkey \"self\"".to_string()
+        ))
+    );
+    let registry = with_doc(record_doc("any", serde_json::json!({}))).unwrap();
+    assert_eq!(registry.mintable("com.example.t"), Ok(()));
+    let registry = with_doc(record_doc("nsid", serde_json::json!({}))).unwrap();
+    assert_eq!(
+        registry.mintable("com.example.t"),
+        Err(Refusal::Key("com.example.t needs an NSID rkey".to_string()))
+    );
 }
 
 #[test]
@@ -463,16 +495,16 @@ fn graphemes_are_counted_against_both_bounds() {
 }
 
 #[test]
-fn an_inline_token_field_is_the_lexicons_fault() {
-    let registry = with_doc(record_doc(
-        "any",
+fn an_inline_token_field_fails_the_load() {
+    // A token is reachable only through a `ref`; written inline as a field
+    // it names nothing, and the load says so.
+    for props in [
         serde_json::json!({"t": {"type": "token"}}),
-    ))
-    .unwrap();
-    let err = registry
-        .validate("com.example.t", None, &serde_json::json!({"t": "x"}))
-        .unwrap_err();
-    assert!(matches!(err, Refusal::Lexicon(_)), "{err:?}");
+        serde_json::json!({"a": {"type": "array", "items": {"type": "token"}}}),
+    ] {
+        let err = with_doc(record_doc("any", props.clone())).unwrap_err();
+        assert!(err.to_string().contains("token"), "{props}: {err}");
+    }
 }
 
 #[test]

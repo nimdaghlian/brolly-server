@@ -233,39 +233,57 @@ are written into this spec's Decisions before chunk 3 starts.
 
 ### H5. The gate
 
-In `adapters/atproto/src/lexicon/` (or `record.rs`):
+The gate is `adapters/atproto/src/record.rs`; the lexicons it consults
+are `adapters/atproto/src/lexicon/`:
 
 ```rust
+// record.rs
 /// What the write asked for, as the lexicons define `validate`.
 pub enum Validate { Required, Skip, Optimistic }   // true, false, absent
-
-pub enum Status { Valid, Unknown }
-
-/// Why a record is refused — a message in the reference's shape, e.g.
-/// `Invalid app.bsky.feed.post record: record/text must not be longer than
-/// 300 graphemes`.
-pub struct Invalid(pub String);
 
 /// H2 steps 1–4: envelope, conversion, lexicon. Returns the IPLD to commit
 /// and the status. `rkey` is `None` for a create that has not minted one.
 pub fn check_record(collection: &Nsid, rkey: Option<&RecordKey>,
                     record: &Value, validate: Validate)
-    -> Result<(Ipld, Status), Invalid>;
+    -> Result<(Ipld, Status), RepoError>;
 
 /// The lexicon's `key` type against an rkey — run by `check_record` when the
-/// rkey is known, and by `apply` right after it mints one.
-pub fn check_key(collection: &Nsid, rkey: &RecordKey) -> Result<(), Invalid>;
+/// rkey is known, and by `apply` right after it mints one (a backstop).
+pub fn check_key(collection: &Nsid, rkey: &RecordKey) -> Result<(), RepoError>;
+
+/// A create with no rkey: whether a minted TID can satisfy the `key`.
+pub fn check_mintable(collection: &Nsid) -> Result<(), RepoError>;
+
+// lexicon/mod.rs
+pub enum Status { Valid, Unknown }
+
+/// Why the registry refused. The gate maps it onto `RepoError`.
+pub enum Refusal {
+    Record(String),      // the record does not hold    → InvalidRecord (400)
+    Key(String),         // the rkey does not hold      → InvalidRecord (400)
+    NotARecord(String),  // the lexicon is not a record → InvalidRecord (400)
+    Lexicon(String),     // the lexicon is broken       → Lexicon (logged 500)
+}
 ```
 
-- **`PlannedWrite::{create, put, update}` gain a `validate: Validate`
+A client refusal's message is in the reference's shape, e.g.
+`Invalid app.bsky.feed.post record: record/text must not be longer than
+300 graphemes`. A `Lexicon` refusal is our fault, not the client's, and
+answers as a logged server error.
+
+- **`PlannedWrite::{create, put, update}` take a `validate: Validate`
   argument**, call `check_record`, and store the returned `Ipld` and
-  `Status`. A create with no rkey runs `check_key` in `apply` immediately
-  after minting the TID, so `createRecord` into `app.bsky.actor.profile`
-  with no rkey is refused (its key is `literal:self`) rather than committed
-  under a TID.
-- `Invalid` becomes `RepoError::InvalidRecord(String)`, which
-  `write_refused` (`xrpc.rs:1335`) answers as `400 InvalidRequest` with the
-  message verbatim.
+  `Status`. A create with no rkey runs `check_mintable` at construction,
+  so `createRecord` into `app.bsky.actor.profile` with no rkey is refused
+  (`… needs rkey "self"`, its key being `literal:self`) before any repo
+  work, rather than committed under a TID; `apply` re-runs `check_key` on
+  the TID it mints as a backstop.
+- `RepoError::InvalidRecord(String)` is answered by `write_refused`
+  (`server/src/xrpc.rs`) as `400 InvalidRequest` with the message verbatim;
+  `RepoError::Lexicon` as a logged 500.
+- The load holds a record's `key` to its grammar — `tid`, `any`, `nsid`,
+  or `literal:` and a valid record key — so `check_key` never meets a key
+  type it cannot read; if it did, that is `Refusal::Lexicon`.
 - `Status` rides `AppliedOp` (beside the committed record H1 adds) to the
   handlers, which put it in the response.
 

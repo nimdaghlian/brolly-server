@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use atrium_api::types::string::{Nsid, Tid};
+use atrium_api::types::string::{Nsid, RecordKey, Tid};
 use serde_json::{Map, Value};
 
 use super::{Refusal, Status};
@@ -34,10 +34,12 @@ const PRIMARY: [&str; 5] = [
 ];
 /// Field types that may not stand as a def of their own.
 const FIELD_ONLY: [&str; 3] = ["ref", "union", "unknown"];
-/// The types a record's schema may contain, wherever it nests.
-const FIELD_TYPES: [&str; 13] = [
+/// The types a record's schema may contain, wherever it nests. Not `token`:
+/// a token is a value reached only through a `ref`, never a field written
+/// inline.
+const FIELD_TYPES: [&str; 12] = [
     "null", "boolean", "integer", "string", "bytes", "cid-link", "blob", "array", "object", "ref",
-    "union", "unknown", "token",
+    "union", "unknown",
 ];
 
 /// A set of loaded lexicons: each document's `defs`, by NSID.
@@ -191,6 +193,9 @@ impl Registry {
                 }
                 Ok(())
             }
+            "token" => Err(fail(format!(
+                "{base}: a token is a value reached through a ref, not a field"
+            ))),
             t if FIELD_TYPES.contains(&t) => Ok(()),
             other => Err(fail(format!("{base}: no such field type {other:?}"))),
         }
@@ -225,6 +230,11 @@ impl Registry {
         if !seen.insert(format!("{nsid}#{name}")) {
             return Ok(());
         }
+        // Through a ref, a token is a value with nothing inside to walk; the
+        // walk proper refuses one written inline as a field.
+        if type_of(def) == Some("token") {
+            return Ok(());
+        }
         self.walk(nsid, def, seen)
     }
 
@@ -250,35 +260,76 @@ impl Registry {
         Ok(Status::Valid)
     }
 
+    /// `collection`'s record `key`, when it names a loaded record lexicon.
+    /// `Ok(None)` for an unknown collection.
+    fn key(&self, collection: &str) -> Result<Option<Key<'_>>, Refusal> {
+        if !self.knows(collection) {
+            return Ok(None);
+        }
+        let main = self
+            .record(collection)
+            .ok_or_else(|| Refusal::NotARecord(collection.to_string()))?;
+        // Every loaded record's key parsed at load (`check_doc`), so a miss
+        // here is a broken registry — ours, not the client's.
+        key_of(main).map(Some).ok_or_else(|| {
+            Refusal::Lexicon(format!("{collection}: a record key type that did not load"))
+        })
+    }
+
+    /// Whether a minted TID can satisfy `collection`'s `key` — the question
+    /// a create with no rkey asks before any repo work (H5). Unknown
+    /// collections, and those keyed `tid` or `any`, can; `literal:X` and
+    /// `nsid` cannot, and the refusal names the rkey they need.
+    pub fn mintable(&self, collection: &str) -> Result<(), Refusal> {
+        match self.key(collection)? {
+            None | Some(Key::Tid | Key::Any) => Ok(()),
+            Some(Key::Nsid) => Err(Refusal::Key(format!("{collection} needs an NSID rkey"))),
+            Some(Key::Literal(want)) => {
+                Err(Refusal::Key(format!("{collection} needs rkey \"{want}\"")))
+            }
+        }
+    }
+
     /// `rkey` against `collection`'s record `key`. Unknown collections pass;
     /// the rkey's own grammar is checked where it is parsed.
     pub fn check_key(&self, collection: &str, rkey: &str) -> Result<(), Refusal> {
-        if !self.knows(collection) {
+        let Some(key) = self.key(collection)? else {
             return Ok(());
-        }
-        let key = self
-            .record(collection)
-            .ok_or_else(|| Refusal::NotARecord(collection.to_string()))?
-            .get("key")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        };
         let (ok, what) = match key {
-            "any" => (true, "any"),
-            "tid" => (Tid::new(rkey.to_string()).is_ok(), "a TID"),
-            "nsid" => (Nsid::new(rkey.to_string()).is_ok(), "an NSID"),
-            other => match other.strip_prefix("literal:") {
-                Some(want) if !want.is_empty() => (rkey == want, want),
-                _ => {
-                    return Err(Refusal::Key(format!(
-                        "record key {rkey} is not allowed: unsupported key type {key}"
-                    )));
-                }
-            },
+            Key::Any => (true, "any"),
+            Key::Tid => (Tid::new(rkey.to_string()).is_ok(), "a TID"),
+            Key::Nsid => (Nsid::new(rkey.to_string()).is_ok(), "an NSID"),
+            Key::Literal(want) => (rkey == want, want),
         };
         if ok {
             Ok(())
         } else {
             Err(Refusal::Key(format!("record key {rkey} is not {what}")))
+        }
+    }
+}
+
+/// A record's `key`, as the lexicon grammar allows it.
+#[derive(Clone, Copy)]
+enum Key<'a> {
+    Tid,
+    Any,
+    Nsid,
+    /// `literal:X`; `X` is itself a valid record key.
+    Literal(&'a str),
+}
+
+/// A record def's `key`, if it is one the grammar allows.
+fn key_of(def: &Value) -> Option<Key<'_>> {
+    match def.get("key").and_then(Value::as_str)? {
+        "tid" => Some(Key::Tid),
+        "any" => Some(Key::Any),
+        "nsid" => Some(Key::Nsid),
+        other => {
+            let want = other.strip_prefix("literal:")?;
+            RecordKey::new(want.to_string()).ok()?;
+            Some(Key::Literal(want))
         }
     }
 }
@@ -377,8 +428,12 @@ fn check_doc(doc: Value) -> Result<(String, Map<String, Value>), LoadError> {
             )));
         }
         if ty == "record" {
-            if def.get("key").and_then(Value::as_str).is_none() {
-                return Err(fail(format!("{id}#{name}: a record needs a key")));
+            if key_of(def).is_none() {
+                return Err(fail(format!(
+                    "{id}#{name}: a record's key must be tid, any, nsid, or literal: \
+                     and a record key; got {:?}",
+                    def.get("key")
+                )));
             }
             if def.get("record").and_then(type_of) != Some("object") {
                 return Err(fail(format!(

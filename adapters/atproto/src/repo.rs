@@ -305,6 +305,9 @@ impl PlannedWrite {
         let collection = parse_nsid(collection)?;
         let rkey = parse_rkey(rkey)?;
         let (record, status) = record::check_record(&collection, rkey.as_ref(), record, validate)?;
+        if rkey.is_none() {
+            record::check_mintable(&collection)?;
+        }
         Ok(PlannedWrite {
             action: WriteAction::Create,
             collection,
@@ -494,9 +497,10 @@ pub async fn apply(
             let minted = tid::mint_after(&floor);
             floor = minted.clone();
             write.rkey = parse_rkey(Some(minted.as_str()))?;
-            // A minted TID against the lexicon's key type: a create into a
-            // `literal:self` collection with no rkey is refused, not
-            // committed under a TID (H5).
+            // A minted TID against the lexicon's key type. `create` already
+            // refused a collection a TID cannot key (`check_mintable`); this
+            // is the backstop, so nothing commits under a key its lexicon
+            // forbids (H5).
             if let Some(rkey) = &write.rkey {
                 record::check_key(&write.collection, rkey)?;
             }
@@ -2255,23 +2259,22 @@ mod tests {
         assert_ne!(rkeys[0], rkeys[1], "two mints must not collide");
     }
 
-    #[tokio::test]
-    async fn a_create_with_no_rkey_into_a_self_keyed_collection_is_refused() {
-        let (_dir, manager, user) = fixture();
-        let key = SigningKey::generate();
-        let (root, rev) = create(blocks(&manager, user), DID, &key).await.unwrap();
-        let write = PlannedWrite::create(
+    #[test]
+    fn a_create_with_no_rkey_into_a_self_keyed_collection_is_refused() {
+        // Decided at construction: a minted TID can never be `self`, so no
+        // repo is touched to find that out (H5).
+        let err = PlannedWrite::create(
             "app.bsky.actor.profile",
             None,
             &json!({"$type": "app.bsky.actor.profile", "displayName": "a"}),
             Validate::Optimistic,
         )
-        .unwrap();
-        let err = apply(blocks(&manager, user), root, &key, vec![write], &rev)
-            .await
-            .unwrap_err();
+        .unwrap_err();
         assert!(matches!(err, RepoError::InvalidRecord(_)), "{err}");
-        assert!(err.to_string().contains("is not self"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "Invalid app.bsky.actor.profile record: app.bsky.actor.profile needs rkey \"self\""
+        );
     }
 
     #[tokio::test]

@@ -5320,6 +5320,10 @@ async fn a_profile_needs_its_self_key() {
         StatusCode::BAD_REQUEST,
         "an rkey-less profile must not land under a TID"
     );
+    assert_eq!(
+        r.json()["message"],
+        "Invalid app.bsky.actor.profile record: app.bsky.actor.profile needs rkey \"self\""
+    );
 
     let r = write(
         &h,
@@ -5416,4 +5420,208 @@ async fn apply_writes_follows_decision_es_table_for_unknown_lexicons() {
     let r = write(&h, &cookie, "applyWrites", batch(false)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["results"][0]["validationStatus"], "unknown");
+}
+
+// --- Decision E's table, verb by verb (stage 4a, H5, H6) -------------------------
+
+/// Every write verb that carries a record, each as its wire shape.
+#[derive(Clone, Copy, Debug)]
+enum Verb {
+    CreateRecord,
+    PutRecord,
+    SwapRecord,
+    SwapCommit,
+    ApplyCreate,
+    ApplyUpdate,
+}
+
+const VERBS: [Verb; 6] = [
+    Verb::CreateRecord,
+    Verb::PutRecord,
+    Verb::SwapRecord,
+    Verb::SwapCommit,
+    Verb::ApplyCreate,
+    Verb::ApplyUpdate,
+];
+
+/// The head commit, for the swap verbs to name.
+async fn head(h: &Harness) -> String {
+    let r = get(
+        h,
+        &format!("/xrpc/com.atproto.sync.getLatestCommit?did=alice.{BASE}"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r.json()["commit"].as_str().unwrap().to_string()
+}
+
+/// `record` into `collection` at a fresh `rkey` through `verb`, with
+/// `validate` set when given. An update first seeds the record it updates;
+/// a swap names the current head (and, for `swapRecord`, "must not exist").
+async fn write_as(
+    h: &Harness,
+    cookie: &str,
+    verb: Verb,
+    collection: &str,
+    rkey: &str,
+    record: &serde_json::Value,
+    validate: Option<bool>,
+) -> Reply {
+    let repo = format!("alice.{BASE}");
+    let (name, mut body) = match verb {
+        Verb::CreateRecord => (
+            "createRecord",
+            json!({"repo": repo, "collection": collection, "rkey": rkey, "record": record}),
+        ),
+        Verb::PutRecord => (
+            "putRecord",
+            json!({"repo": repo, "collection": collection, "rkey": rkey, "record": record}),
+        ),
+        Verb::SwapRecord => (
+            "swapRecord",
+            json!({"repo": repo, "collection": collection, "rkey": rkey, "record": record,
+                   "swapRecord": null, "swapCommit": head(h).await}),
+        ),
+        Verb::SwapCommit => (
+            "swapCommit",
+            json!({"repo": repo, "collection": collection, "rkey": rkey, "record": record,
+                   "commitCid": head(h).await}),
+        ),
+        Verb::ApplyCreate => (
+            "applyWrites",
+            json!({"repo": repo, "writes": [{"$type": "com.atproto.repo.applyWrites#create",
+                   "collection": collection, "rkey": rkey, "value": record}]}),
+        ),
+        Verb::ApplyUpdate => {
+            let seed = json!({"repo": repo, "collection": collection, "rkey": rkey,
+                              "record": {"$type": collection, "createdAt": CREATED_AT, "text": "seed"}});
+            let r = write(h, cookie, "putRecord", seed).await;
+            assert_eq!(r.status, StatusCode::OK, "seed: {}", r.text());
+            (
+                "applyWrites",
+                json!({"repo": repo, "writes": [{"$type": "com.atproto.repo.applyWrites#update",
+                       "collection": collection, "rkey": rkey, "value": record}]}),
+            )
+        }
+    };
+    if let Some(validate) = validate {
+        body["validate"] = json!(validate);
+    }
+    write(h, cookie, name, body).await
+}
+
+/// The `validationStatus` a successful write answered with, wherever its
+/// verb puts it.
+fn validation_status(verb: Verb, reply: &Reply) -> serde_json::Value {
+    match verb {
+        Verb::ApplyCreate | Verb::ApplyUpdate => {
+            reply.json()["results"][0]["validationStatus"].clone()
+        }
+        _ => reply.json()["validationStatus"].clone(),
+    }
+}
+
+#[tokio::test]
+async fn every_write_verb_follows_decision_es_table() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let bad = json!({"$type": "app.bsky.feed.post", "text": "no date"});
+    let mut n = 0;
+    let mut fresh = || {
+        n += 1;
+        tid(n)
+    };
+
+    for verb in VERBS {
+        // Unknown under validate:true: refused by name. (An update's seed
+        // lands unvalidated first, so there is something to update.)
+        let thing = json!({"$type": "com.example.thing", "x": 1});
+        let r = write_as(
+            &h,
+            &cookie,
+            verb,
+            "com.example.thing",
+            &fresh(),
+            &thing,
+            Some(true),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{verb:?}: {}", r.text());
+        assert_eq!(
+            r.json()["message"],
+            "Unknown lexicon type: com.example.thing",
+            "{verb:?}"
+        );
+
+        // Known and invalid: refused whatever validate says.
+        for validate in [None, Some(true), Some(false)] {
+            let r = write_as(
+                &h,
+                &cookie,
+                verb,
+                "app.bsky.feed.post",
+                &fresh(),
+                &bad,
+                validate,
+            )
+            .await;
+            assert_eq!(
+                r.status,
+                StatusCode::BAD_REQUEST,
+                "{verb:?} {validate:?}: {}",
+                r.text()
+            );
+            assert_eq!(
+                r.json()["message"],
+                "Invalid app.bsky.feed.post record: record must have the property \"createdAt\"",
+                "{verb:?} {validate:?}"
+            );
+        }
+
+        // Known and valid: lands, and says so, under true and false alike.
+        for validate in [Some(true), Some(false)] {
+            let r = write_as(
+                &h,
+                &cookie,
+                verb,
+                "app.bsky.feed.post",
+                &fresh(),
+                &post("ok"),
+                validate,
+            )
+            .await;
+            assert_eq!(
+                r.status,
+                StatusCode::OK,
+                "{verb:?} {validate:?}: {}",
+                r.text()
+            );
+            assert_eq!(
+                validation_status(verb, &r),
+                "valid",
+                "{verb:?} {validate:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_post_under_a_key_that_is_not_a_tid_is_refused() {
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let r = write_as(
+        &h,
+        &cookie,
+        Verb::PutRecord,
+        "app.bsky.feed.post",
+        "notatid",
+        &post("hi"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(
+        r.json()["message"],
+        "Invalid app.bsky.feed.post record: record key notatid is not a TID"
+    );
 }

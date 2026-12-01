@@ -92,6 +92,7 @@ impl Registry {
             "union" => self.union(base, schema, value, path, depth),
             // A token is a value reached through a `ref` (`reference`
             // handles it); written inline as a field it can hold nothing.
+            // The load refuses that, so this is a backstop.
             "token" => broken(format!("{path}: a token is a value, not a field")),
             other => broken(format!("{path}: the lexicon has no rule for {other:?}")),
         }

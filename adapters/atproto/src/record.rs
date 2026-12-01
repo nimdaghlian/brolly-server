@@ -52,7 +52,8 @@ fn lexicons() -> Result<&'static lexicon::Registry, RepoError> {
 
 /// H2 and H5: envelope, data model, lexicon. The IPLD to commit and the
 /// status to answer with. `rkey` is `None` for a create that has not
-/// minted one; `apply` runs [`check_key`] once it has.
+/// minted one: its constructor runs [`check_mintable`], and `apply` runs
+/// [`check_key`] once it has minted, as a backstop.
 pub fn check_record(
     collection: &Nsid,
     rkey: Option<&RecordKey>,
@@ -77,6 +78,15 @@ pub fn check_record(
 pub fn check_key(collection: &Nsid, rkey: &RecordKey) -> Result<(), RepoError> {
     lexicons()?
         .check_key(collection.as_str(), rkey.as_str())
+        .map_err(|why| refused(collection, why))
+}
+
+/// A create with no rkey: whether the TID `apply` will mint can satisfy the
+/// lexicon's `key`. A `literal:self` or `nsid` collection is refused here,
+/// before any repo work, naming the rkey it needs (H5).
+pub fn check_mintable(collection: &Nsid) -> Result<(), RepoError> {
+    lexicons()?
+        .mintable(collection.as_str())
         .map_err(|why| refused(collection, why))
 }
 

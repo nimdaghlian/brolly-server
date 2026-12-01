@@ -389,10 +389,36 @@ fn parse_nsid(collection: &str) -> Result<Nsid, RepoError> {
 }
 
 /// The rkey, under the lexicon's own grammar — `^[a-zA-Z0-9.\-_:~]{1,512}$`
-/// minus `.` and `..` (1, B).
+/// minus `.` and `..` (1, B) — and never one that would name a Solid
+/// auxiliary resource (stage 4b, H5): the record *is* the resource
+/// `/~/{collection}/{rkey}` (ADR 0022), and a path ending `.acl` or `.meta`
+/// is an ACL or a description to the core (`store/src/resources.rs`,
+/// `check_kind`). Every `PlannedWrite` constructor and the mint go through
+/// here, so no verb can commit one. Minted TIDs never end that way.
 fn parse_rkey(rkey: Option<&str>) -> Result<Option<RecordKey>, RepoError> {
+    let Some(rkey) = parse_key_grammar(rkey)? else {
+        return Ok(None);
+    };
+    if names_an_auxiliary(rkey.as_str()) {
+        return Err(RepoError::InvalidRecord(format!(
+            "record key {} is not allowed: it would name a Solid auxiliary resource",
+            rkey.as_str()
+        )));
+    }
+    Ok(Some(rkey))
+}
+
+/// The rkey grammar alone — what a *read* is held to. A listing cursor that
+/// names an auxiliary is still a well-formed position (H5: reads are
+/// unchanged).
+fn parse_key_grammar(rkey: Option<&str>) -> Result<Option<RecordKey>, RepoError> {
     rkey.map(|r| RecordKey::new(r.to_string()).map_err(|e| RepoError::BadPath(format!("{e}: {r}"))))
         .transpose()
+}
+
+/// Would `/~/{collection}/{rkey}` be an auxiliary resource's path?
+fn names_an_auxiliary(rkey: &str) -> bool {
+    rkey.ends_with(".acl") || rkey.ends_with(".meta")
 }
 
 /// A record's location in a repo: `collection/rkey`, validated by atrium's
@@ -814,8 +840,9 @@ pub async fn list_records(
     // requires a non-empty rkey, and a prefix is all the walk needs.
     let prefix = format!("{}/", parse_nsid(collection)?.as_str());
     // The cursor is an rkey and is held to the same grammar: a listing is not
-    // a place to accept a path the write path would refuse.
-    parse_rkey(after)?;
+    // a place to accept a path the write path would refuse (the grammar only:
+    // H5's write rule is not a read's).
+    parse_key_grammar(after)?;
 
     // Every key under the collection, in walk order, with its record CID.
     // Reading the keys cannot be capped — the cursor's position is only known
@@ -2275,6 +2302,75 @@ mod tests {
             err.to_string(),
             "Invalid app.bsky.actor.profile record: app.bsky.actor.profile needs rkey \"self\""
         );
+    }
+
+    #[test]
+    fn an_rkey_that_would_name_a_solid_auxiliary_is_refused_by_every_constructor() {
+        // Stage 4b, H5: `/~/{collection}/{rkey}` is the record's resource,
+        // and a path ending `.acl` or `.meta` is an auxiliary to the core.
+        // Refused before any repo work, whichever verb carries it.
+        let record = json!({"$type": "com.example.thing", "x": 1});
+        for rkey in ["foo.acl", "foo.meta", ".acl", "a.b.meta"] {
+            let attempts = [
+                PlannedWrite::create(
+                    "com.example.thing",
+                    Some(rkey),
+                    &record,
+                    Validate::Optimistic,
+                )
+                .map(|_| ()),
+                PlannedWrite::put(
+                    "com.example.thing",
+                    rkey,
+                    &record,
+                    RecordSwap::Any,
+                    Validate::Optimistic,
+                )
+                .map(|_| ()),
+                PlannedWrite::put(
+                    "com.example.thing",
+                    rkey,
+                    &record,
+                    RecordSwap::MustNotExist,
+                    Validate::Optimistic,
+                )
+                .map(|_| ()),
+                PlannedWrite::update("com.example.thing", rkey, &record, Validate::Optimistic)
+                    .map(|_| ()),
+                PlannedWrite::delete("com.example.thing", rkey).map(|_| ()),
+            ];
+            for attempt in attempts {
+                let err = attempt.unwrap_err();
+                assert!(matches!(err, RepoError::InvalidRecord(_)), "{rkey}: {err}");
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "record key {rkey} is not allowed: it would name a Solid auxiliary resource"
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rkeys_near_an_auxiliary_suffix_and_reads_are_unaffected() {
+        let record = json!({"$type": "com.example.thing", "x": 1});
+        for rkey in ["foo.aclx", "acl", "meta", "a:b~c", "foo.ac"] {
+            assert!(
+                PlannedWrite::create(
+                    "com.example.thing",
+                    Some(rkey),
+                    &record,
+                    Validate::Optimistic
+                )
+                .is_ok(),
+                "{rkey}"
+            );
+        }
+        // getRecord's path is the grammar alone: `foo.acl` is simply a record
+        // that cannot exist, so it reads as not found (H5).
+        assert!(record_path("com.example.thing", "foo.acl").is_ok());
+        assert!(parse_key_grammar(Some("foo.acl")).is_ok());
     }
 
     #[tokio::test]

@@ -1382,6 +1382,56 @@ async fn a_record_that_is_not_an_object_is_a_400_at_every_write_endpoint() {
     );
 }
 
+#[tokio::test]
+async fn an_rkey_naming_a_solid_auxiliary_is_refused_on_every_write() {
+    // Stage 4b, H5. `swapCommit`'s commitCid is never read: the refusal is
+    // the write plan's, before the head is opened.
+    let h = harness().await;
+    let (_, cookie) = a_member(&h, "alice").await;
+    let thing = json!({"$type": "com.example.thing", "x": 1});
+    let before = commits(&h.db.pool).await.len();
+    for (verb, body, rkey) in [
+        (
+            "createRecord",
+            json!({"collection": "com.example.thing", "rkey": "foo.acl", "record": thing}),
+            "foo.acl",
+        ),
+        (
+            "putRecord",
+            json!({"collection": "com.example.thing", "rkey": "foo.meta", "record": thing}),
+            "foo.meta",
+        ),
+        (
+            "swapCommit",
+            json!({"collection": "com.example.thing", "rkey": "foo.acl", "record": thing,
+                   "commitCid": "bafyreihnotreadbeforetherefusal"}),
+            "foo.acl",
+        ),
+        (
+            "applyWrites",
+            json!({"writes": [{"$type": "com.atproto.repo.applyWrites#delete",
+                               "collection": "com.example.thing", "rkey": "foo.meta"}]}),
+            "foo.meta",
+        ),
+    ] {
+        let r = post_json(
+            &h,
+            &format!("/xrpc/com.atproto.repo.{verb}"),
+            body,
+            Some(&cookie),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{verb}: {}", r.text());
+        assert_eq!(r.json()["error"], "InvalidRequest", "{verb}");
+        assert_eq!(
+            r.json()["message"],
+            format!("record key {rkey} is not allowed: it would name a Solid auxiliary resource"),
+            "{verb}"
+        );
+    }
+    assert_eq!(commits(&h.db.pool).await.len(), before, "nothing committed");
+}
+
 // --- DPoP-bound callers ------------------------------------------------------------
 
 // Chunk 5 (B) makes PAR look these up in the harness's `StaticClients`. It must

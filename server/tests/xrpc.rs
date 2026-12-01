@@ -4211,7 +4211,7 @@ async fn list_records_serves_what_get_record_serves() {
     )
     .await
     .json();
-    let other = get(&h, &uri(root["commit"].as_str().unwrap())).await;
+    let other = get(&h, &uri(root["cid"].as_str().unwrap())).await;
     assert_eq!(other.status, StatusCode::NOT_FOUND);
 }
 
@@ -4390,12 +4390,14 @@ async fn get_latest_commit_is_the_head_the_write_landed() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(reply.json()["commit"], head.root_cid);
+    // The lexicon names it `cid` (com.atproto.sync.getLatestCommit).
+    assert_eq!(reply.json()["cid"], head.root_cid);
+    assert!(reply.json().get("commit").is_none(), "{}", reply.text());
     assert_eq!(reply.json()["rev"], head.rev.as_str());
 
     // And the same commit the firehose announced.
     let announced = commits(&h.db.pool).await.pop().expect("a commit event");
-    assert_eq!(reply.json()["commit"], announced.commit_cid);
+    assert_eq!(reply.json()["cid"], announced.commit_cid);
     assert_eq!(reply.json()["rev"], announced.rev.as_str());
 }
 
@@ -5452,7 +5454,7 @@ async fn head(h: &Harness) -> String {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    r.json()["commit"].as_str().unwrap().to_string()
+    r.json()["cid"].as_str().unwrap().to_string()
 }
 
 /// `record` into `collection` at a fresh `rkey` through `verb`, with

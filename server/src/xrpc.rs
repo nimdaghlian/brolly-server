@@ -1079,8 +1079,9 @@ pub async fn get_latest_commit(
         Ok(handle) => handle,
         Err(response) => return response,
     };
+    // The lexicon names the head `cid`, not `commit`.
     Json(json!({
-        "commit": handle.root.to_string(),
+        "cid": handle.root.to_string(),
         "rev": handle.rev.as_str(),
     }))
     .into_response()

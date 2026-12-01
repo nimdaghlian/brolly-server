@@ -105,7 +105,7 @@ All five sit on what stage 1 built and none writes anything.
   resynchronising consumer asks with; the honest answer is the subset.
   CIDs parse with atrium's own `Cid` grammar; unparseable ones are a
   `InvalidRequest`, not a 500.
-- **`sync.getLatestCommit`** (`did`): `{commit, rev}` straight off the
+- **`sync.getLatestCommit`** (`did`): `{cid, rev}` (the lexicon names the head `cid`) straight off the
   `atproto_repos` row — the state table's whole job. The commit CID is the
   repo's current root; `rev` is the row's own TID, the same 13 characters
   every consumer compares.
@@ -299,7 +299,7 @@ Postgres-is-admin-only rule: what a member made leaves with their export.
   current root in its header; a missing CID is simply absent; an
   unparseable CID is `InvalidRequest`; the bytes are the same block bytes
   `getRepo` serves.
-- **`getLatestCommit`**: `{commit, rev}` matches `atproto_repos` — the
+- **`getLatestCommit`**: `{cid, rev}` matches `atproto_repos` — the
   same root a write lands and the same TID the firehose emits.
 - **`getRepoStatus`**: active account → `{did, active: true}`; a disabled
   account → `active: false` + `status: "takendown"`; unknown DID →

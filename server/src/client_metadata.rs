@@ -14,6 +14,10 @@
 //! remote path's three documents (spec 6, H5) ride the same transport: a
 //! foreign issuer's discovery document and key set as JSON, a remote WebID's
 //! profile document as RDF.
+//!
+//! One exception, for development only: under `BROLLY_DEV_LOCAL_WEBIDS` the
+//! WebID fetcher, and no other, may read plain HTTP from loopback and private
+//! addresses ([`Fetcher::for_local_webids`], ADR 0023).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -82,6 +86,16 @@ pub trait ClientLookup: Send + Sync {
     /// production [`Fetcher`] drops its cached answer first.
     fn refetch<'a>(&'a self, url: &'a Url) -> Lookup<'a, Self::Document, Self::Invalid> {
         self.fetch(url)
+    }
+
+    /// Does this lookup fetch plain `http://` URLs?
+    ///
+    /// `false` for everything production builds, save the WebID fetcher
+    /// under `BROLLY_DEV_LOCAL_WEBIDS` (ADR 0023). Linking asks, so an
+    /// `http://` WebID is linkable exactly when its document can be read —
+    /// the setting lives in the one fetcher and is not threaded twice.
+    fn fetches_plain_http(&self) -> bool {
+        false
     }
 }
 
@@ -415,13 +429,14 @@ impl<I: std::fmt::Display> std::fmt::Display for Failure<I> {
 pub struct Fetcher<D: Document> {
     http: reqwest::Client,
     cache: Cache<String, Cached<D>>,
-    allow_loopback: bool,
+    reach: PublicOnly,
+    allow_http: bool,
     _document: std::marker::PhantomData<D>,
 }
 
 impl<D: Document> Fetcher<D> {
     pub fn new() -> Result<Self, reqwest::Error> {
-        Self::build(false, false, OK_TTL, ERR_TTL)
+        Self::build(PublicOnly::default(), false, OK_TTL, ERR_TTL)
     }
 
     /// For tests that fetch from `http://127.0.0.1:PORT` — this module's unit
@@ -438,16 +453,24 @@ impl<D: Document> Fetcher<D> {
         ok_ttl: Duration,
         err_ttl: Duration,
     ) -> Result<Self, reqwest::Error> {
-        Self::build(allow_loopback, allow_http, ok_ttl, err_ttl)
+        Self::build(
+            PublicOnly {
+                allow_loopback,
+                allow_local: false,
+            },
+            allow_http,
+            ok_ttl,
+            err_ttl,
+        )
     }
 
     fn build(
-        allow_loopback: bool,
+        reach: PublicOnly,
         allow_http: bool,
         ok_ttl: Duration,
         err_ttl: Duration,
     ) -> Result<Self, reqwest::Error> {
-        let http = hardened_http(allow_loopback, allow_http, TIMEOUT)?;
+        let http = transport(reach, allow_http, TIMEOUT)?;
         let cache = Cache::builder()
             .max_capacity(CAPACITY)
             .expire_after(Lifetimes {
@@ -458,17 +481,21 @@ impl<D: Document> Fetcher<D> {
         Ok(Self {
             http,
             cache,
-            allow_loopback,
+            reach,
+            allow_http,
             _document: std::marker::PhantomData,
         })
     }
 
-    /// Would connecting to this URL's host skip the resolver filter?
+    /// Would connecting to this URL's host skip the resolver filter? An IP
+    /// literal never reaches the resolver, so it is held to the resolver's
+    /// rule here, minus the public addresses: a literal is refused unless
+    /// the reach allows it as loopback or, in development, as local.
     fn host_allowed(&self, url: &Url) -> bool {
         match url.host() {
             Some(Host::Domain(_)) => true,
-            Some(Host::Ipv4(ip)) => self.allow_loopback && ip.is_loopback(),
-            Some(Host::Ipv6(ip)) => self.allow_loopback && ip.is_loopback(),
+            Some(Host::Ipv4(ip)) => self.reach.allows_non_public(IpAddr::V4(ip)),
+            Some(Host::Ipv6(ip)) => self.reach.allows_non_public(IpAddr::V6(ip)),
             None => false,
         }
     }
@@ -550,6 +577,96 @@ impl<D: Document> ClientLookup for Fetcher<D> {
                 .await
         })
     }
+
+    fn fetches_plain_http(&self) -> bool {
+        self.allow_http
+    }
+}
+
+// --- local WebIDs, for development (ADR 0023) -------------------------------------
+
+/// The variable that turns on [`Fetcher::for_local_webids`]. Development
+/// only: never set it on an instance anyone else can reach.
+pub const LOCAL_WEBIDS_VAR: &str = "BROLLY_DEV_LOCAL_WEBIDS";
+
+/// Is `BROLLY_DEV_LOCAL_WEBIDS` on? `1` or `true`, like the other switches;
+/// anything else, or unset, is off.
+pub fn local_webids_from_env() -> bool {
+    std::env::var(LOCAL_WEBIDS_VAR).is_ok_and(|v| v == "1" || v == "true")
+}
+
+impl Fetcher<WebIdDocument> {
+    /// The WebID fetcher a development instance builds under
+    /// `BROLLY_DEV_LOCAL_WEBIDS` (ADR 0023): plain `http://`, and loopback
+    /// and private addresses ([`is_local`]) as well as public ones, so an
+    /// agent served on the developer's own machine — `host.orb.internal`
+    /// from inside OrbStack — can be linked and can use its tokens.
+    ///
+    /// Only `Fetcher<WebIdDocument>` has it: client metadata, key sets,
+    /// issuer discovery and the AppView proxy cannot be built this way, so
+    /// no setting can widen them. Everything else about the transport — no
+    /// redirects, no proxies, the timeout, the body cap, the cache — is
+    /// production's.
+    pub fn for_local_webids() -> Result<Self, reqwest::Error> {
+        Self::build(
+            PublicOnly {
+                allow_loopback: true,
+                allow_local: true,
+            },
+            true,
+            OK_TTL,
+            ERR_TTL,
+        )
+    }
+}
+
+/// The WebID fetcher, widened for development only when `local_webids` is
+/// set (ADR 0023). What the server and the CLI's `link-webid` both build.
+pub fn webid_fetcher(local_webids: bool) -> Result<Fetcher<WebIdDocument>, reqwest::Error> {
+    if local_webids {
+        Fetcher::for_local_webids()
+    } else {
+        Fetcher::new()
+    }
+}
+
+/// Every network fetcher the server holds, built in one place so the
+/// development flag can be seen to reach exactly one of them.
+pub struct Fetchers {
+    /// ATProto OAuth clients are identified by a URL serving their metadata.
+    /// Fetched from public addresses only, validated, cached.
+    pub clients: Fetcher<ClientMetadata>,
+    /// A confidential client's key set (stage 2, F): the document a
+    /// `jwks_uri` names, on the same hardened transport as the metadata.
+    pub client_jwks: Fetcher<ClientJwks>,
+    /// Solid-OIDC clients with a Client ID Document are identified by the
+    /// document itself (spec 6, H3): the same hardened transport, asking
+    /// for RDF instead of JSON.
+    pub solid_clients: Fetcher<ClientIdDocument>,
+    /// A foreign Solid-OIDC issuer's discovery document (spec 6, H5): the
+    /// same transport again, asking for JSON, cached per issuer — the remote
+    /// path a token whose `iss` is not ours takes.
+    pub issuer_discovery: Fetcher<RemoteDiscovery>,
+    /// That issuer's key set (spec 6, H5).
+    pub issuer_jwks: Fetcher<RemoteJwks>,
+    /// A remote WebID's profile document (spec 6, H5): the dereference the
+    /// issuer binding and linking read, asking for RDF like the Client ID
+    /// Document fetch, cached per WebID. The one fetcher
+    /// `BROLLY_DEV_LOCAL_WEBIDS` widens (ADR 0023).
+    pub webid_documents: Fetcher<WebIdDocument>,
+}
+
+impl Fetchers {
+    pub fn new(local_webids: bool) -> Result<Self, reqwest::Error> {
+        Ok(Self {
+            clients: Fetcher::new()?,
+            client_jwks: Fetcher::new()?,
+            solid_clients: Fetcher::new()?,
+            issuer_discovery: Fetcher::new()?,
+            issuer_jwks: Fetcher::new()?,
+            webid_documents: webid_fetcher(local_webids)?,
+        })
+    }
 }
 
 /// Successes are kept longer than failures.
@@ -585,6 +702,24 @@ pub(crate) fn hardened_http(
     allow_http: bool,
     timeout: Duration,
 ) -> Result<reqwest::Client, reqwest::Error> {
+    transport(
+        PublicOnly {
+            allow_loopback,
+            allow_local: false,
+        },
+        allow_http,
+        timeout,
+    )
+}
+
+/// The client behind [`hardened_http`] and [`Fetcher`], with the resolver's
+/// reach spelled out. Only [`Fetcher::for_local_webids`] ever passes
+/// `allow_local`.
+fn transport(
+    reach: PublicOnly,
+    allow_http: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
     // Idempotent. Here as well as in main so no constructor can reach
     // reqwest's panic for a missing crypto provider.
     crate::tls::install_crypto_provider();
@@ -594,36 +729,44 @@ pub(crate) fn hardened_http(
         .timeout(timeout)
         .user_agent(FETCH_USER_AGENT)
         .https_only(!allow_http)
-        .dns_resolver(PublicOnly { allow_loopback })
+        .dns_resolver(reach)
         .build()
 }
 
 /// Resolves with tokio's resolver, then drops every address [`is_public`]
 /// refuses. If none survive, resolution fails, so the connection is never
 /// attempted.
+///
+/// `allow_loopback` (tests) keeps loopback addresses too; `allow_local`
+/// (the development WebID fetcher, ADR 0023, and nothing else) keeps
+/// [`is_local`] ones. Both are off in [`Default`], which is production.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PublicOnly {
     allow_loopback: bool,
+    allow_local: bool,
+}
+
+impl PublicOnly {
+    /// May this address be used although [`is_public`] refuses it?
+    fn allows_non_public(&self, ip: IpAddr) -> bool {
+        (self.allow_loopback && ip.to_canonical().is_loopback())
+            || (self.allow_local && is_local(ip))
+    }
 }
 
 impl Resolve for PublicOnly {
     fn resolve(&self, name: Name) -> Resolving {
-        Box::pin(resolve_public(
-            name.as_str().to_owned(),
-            self.allow_loopback,
-        ))
+        Box::pin(resolve_public(name.as_str().to_owned(), *self))
     }
 }
 
 async fn resolve_public(
     host: String,
-    allow_loopback: bool,
+    reach: PublicOnly,
 ) -> Result<Addrs, Box<dyn std::error::Error + Send + Sync>> {
     let allowed: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
         .await?
-        .filter(|addr| {
-            is_public(addr.ip()) || (allow_loopback && addr.ip().to_canonical().is_loopback())
-        })
+        .filter(|addr| is_public(addr.ip()) || reach.allows_non_public(addr.ip()))
         .collect();
     if allowed.is_empty() {
         return Err(std::io::Error::other("the host has no public address").into());
@@ -699,6 +842,27 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         || (s[0] == 0x2001 && s[1] == 0x0db8)           // 2001:db8::/32, documentation
         || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0); // 2001:2::/48, benchmarking
     !refused
+}
+
+/// The addresses a developer's own machine answers on, which the
+/// development WebID fetcher may reach as well as public ones (ADR 0023):
+/// loopback, RFC 1918, RFC 4193 unique local (OrbStack's IPv6, `fd07:…`),
+/// and OrbStack's IPv4 ranges — `0.250.250.0/24`, where
+/// `host.orb.internal` points from inside a container, and
+/// `198.18.0.0/15`, its machines' and containers' network.
+///
+/// Never consulted unless `BROLLY_DEV_LOCAL_WEBIDS` built the fetcher.
+fn is_local(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || (a == 0 && b == 250 && c == 250)
+                || (a == 198 && (b & 0b1111_1110) == 18)
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
 }
 
 #[cfg(test)]
@@ -1622,6 +1786,116 @@ mod fetch_tests {
         ));
     }
 
+    // --- local WebIDs, for development (ADR 0023) -------------------------------------
+
+    /// `BROLLY_DEV_LOCAL_WEBIDS` widens the WebID fetcher and nothing else:
+    /// with the server's fetchers built as `main.rs` builds them, a WebID
+    /// served over plain HTTP on loopback is read, and the same URL is
+    /// refused by every other fetcher — refused by the transport
+    /// (`Unreachable`), not read and found wanting (`Invalid`). Off, the
+    /// WebID fetcher refuses it too.
+    #[tokio::test]
+    async fn the_development_flag_reaches_the_webid_fetcher_and_nothing_else() {
+        let url = serve(|_| {
+            Router::new().route(
+                "/profile",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/turtle")],
+                        "@prefix solid: <http://www.w3.org/ns/solid/terms#>.\n\
+                         <#it> solid:oidcIssuer <https://brolly.test> .",
+                    )
+                }),
+            )
+        })
+        .await;
+        let webid = url.join("/profile#it").unwrap();
+        assert_eq!(webid.scheme(), "http");
+
+        let on = Fetchers::new(true).unwrap();
+        assert!(
+            on.webid_documents
+                .fetch(&webid)
+                .await
+                .unwrap()
+                .names("https://brolly.test")
+        );
+        assert!(on.webid_documents.fetches_plain_http());
+        assert_eq!(
+            on.clients.fetch(&webid).await.err(),
+            Some(LookupError::Unreachable)
+        );
+        assert_eq!(
+            on.client_jwks.fetch(&webid).await.err(),
+            Some(LookupError::Unreachable)
+        );
+        assert_eq!(
+            on.solid_clients.fetch(&webid).await.err(),
+            Some(LookupError::Unreachable)
+        );
+        assert_eq!(
+            on.issuer_discovery.fetch(&webid).await.err(),
+            Some(LookupError::Unreachable)
+        );
+        assert_eq!(
+            on.issuer_jwks.fetch(&webid).await.err(),
+            Some(LookupError::Unreachable)
+        );
+        assert!(!on.clients.fetches_plain_http());
+        assert!(!on.client_jwks.fetches_plain_http());
+        assert!(!on.solid_clients.fetches_plain_http());
+        assert!(!on.issuer_discovery.fetches_plain_http());
+        assert!(!on.issuer_jwks.fetches_plain_http());
+
+        let off = Fetchers::new(false).unwrap();
+        assert_eq!(
+            off.webid_documents.fetch(&webid).await.err(),
+            Some(LookupError::Unreachable)
+        );
+        assert!(!off.webid_documents.fetches_plain_http());
+    }
+
+    /// A name, not only a literal: the widened resolver keeps loopback.
+    #[tokio::test]
+    async fn the_development_resolver_keeps_local_addresses() {
+        let allowed = PublicOnly {
+            allow_loopback: false,
+            allow_local: true,
+        }
+        .resolve("localhost".parse().unwrap())
+        .await;
+        assert!(allowed.is_ok_and(|mut addrs| addrs.next().is_some()));
+    }
+
+    #[test]
+    fn local_is_loopback_private_unique_local_and_orbstack() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.10",
+            "0.250.250.254", // host.orb.internal, from inside OrbStack
+            "198.19.249.3",  // an OrbStack machine
+            "::1",
+            "fd07:b51a:cc66:f0::fe", // host.orb.internal, IPv6
+            "::ffff:192.168.1.10",
+        ] {
+            assert!(is_local(ip.parse().unwrap()), "{ip} should be local");
+        }
+        for ip in [
+            "8.8.8.8",
+            "0.0.0.0",
+            "0.1.2.3",
+            "169.254.169.254", // cloud metadata: link-local stays refused
+            "100.64.0.1",
+            "224.0.0.1",
+            "fe80::1",
+            "2606:4700::1111",
+        ] {
+            assert!(!is_local(ip.parse().unwrap()), "{ip} should not be local");
+        }
+    }
+
     // --- PublicOnly -----------------------------------------------------------------
 
     #[test]
@@ -1729,6 +2003,7 @@ mod fetch_tests {
 
         let allowed = PublicOnly {
             allow_loopback: true,
+            allow_local: false,
         }
         .resolve("localhost".parse().unwrap())
         .await;

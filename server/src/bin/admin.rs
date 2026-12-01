@@ -703,12 +703,19 @@ async fn link_webid(pool: &sqlx::PgPool, base_domain: &str, args: &[String]) -> 
         return ExitCode::FAILURE;
     };
 
-    // The production fetcher: HTTPS from public addresses, cached per
-    // WebID — the same transport the server verifies foreign tokens with.
-    let lookup = match brolly_server::client_metadata::Fetcher::<
-        brolly_solid::webid_documents::WebIdDocument,
-    >::new()
-    {
+    // The server's own WebID fetcher: HTTPS from public addresses, cached
+    // per WebID — the same transport the server verifies foreign tokens
+    // with, widened by the same development switch when it is set
+    // (ADR 0023), so the CLI and the server agree on what is linkable.
+    let local_webids = brolly_server::client_metadata::local_webids_from_env();
+    if local_webids {
+        eprintln!(
+            "warning: {} is set — development only, never in production: the WebID may be \
+             fetched over plain http and from loopback and private addresses",
+            brolly_server::client_metadata::LOCAL_WEBIDS_VAR
+        );
+    }
+    let lookup = match brolly_server::client_metadata::webid_fetcher(local_webids) {
         Ok(fetcher) => fetcher,
         Err(e) => {
             eprintln!("could not build the fetcher: {e}");

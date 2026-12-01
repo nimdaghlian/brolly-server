@@ -1129,20 +1129,7 @@ impl From<brolly_identity::db::DbError> for LinkError {
 }
 
 /// Link a WebID to a member's account, after the WebID vouches for this
-/// issuer (ADR 0020).
-///
-/// The checks, in order — cheapest first, and every refusal before the
-/// write:
-///
-/// 1. The WebID is an `https` URL.
-/// 2. It is not one this instance hosts. A hosted WebID's issuer triple is
-///    written by this instance, so it always names this issuer — the check
-///    that follows would prove nothing, and the link would be an escalation.
-/// 3. The WebID's own document, dereferenced, names this issuer in
-///    `solid:oidcIssuer` — the WebID's own assertion, read from the WebID,
-///    exactly as the remote verification path reads it on every foreign
-///    token.
-/// 4. The link is recorded, one WebID to one account.
+/// issuer (ADR 0020): [`verify_webid`], then the write.
 ///
 /// The caller owns the `lookup` — the operator CLI passes the production
 /// fetcher; a test passes a fixed set of documents — so the network half of
@@ -1154,8 +1141,35 @@ pub async fn link_webid(
     user: &User,
     webid: &str,
 ) -> Result<store::Linked, LinkError> {
+    verify_webid(lookup, base_domain, webid).await?;
+    Ok(store::link_webid(pool, user.id, webid).await?)
+}
+
+/// Everything [`link_webid`] checks before it writes. Separate so the
+/// service API can verify before it creates the account the link will
+/// name (ADR 0023), and leave nothing behind when the WebID says no.
+///
+/// The checks, in order — cheapest first:
+///
+/// 1. The WebID is an `https` URL — or `http`, when the lookup itself
+///    fetches plain HTTP, which only the development WebID fetcher does
+///    (`BROLLY_DEV_LOCAL_WEBIDS`, ADR 0023).
+/// 2. It is not one this instance hosts. A hosted WebID's issuer triple is
+///    written by this instance, so it always names this issuer — the check
+///    that follows would prove nothing, and the link would be an escalation.
+/// 3. The WebID's own document, dereferenced, names this issuer in
+///    `solid:oidcIssuer` — the WebID's own assertion, read from the WebID,
+///    exactly as the remote verification path reads it on every foreign
+///    token.
+pub async fn verify_webid(
+    lookup: &dyn ClientLookup<Document = WebIdDocument, Invalid = InvalidWebIdDocument>,
+    base_domain: &str,
+    webid: &str,
+) -> Result<(), LinkError> {
     let url = Url::parse(webid).map_err(|_| LinkError::NotAnHttpsUrl)?;
-    if url.scheme() != "https" {
+    let linkable_scheme =
+        url.scheme() == "https" || (url.scheme() == "http" && lookup.fetches_plain_http());
+    if !linkable_scheme {
         return Err(LinkError::NotAnHttpsUrl);
     }
     if webid::local_username(webid, base_domain).is_some()
@@ -1168,8 +1182,7 @@ pub async fn link_webid(
     if !document.names(&format!("https://{base_domain}")) {
         return Err(LinkError::NotOurIssuer);
     }
-
-    Ok(store::link_webid(pool, user.id, webid).await?)
+    Ok(())
 }
 
 #[cfg(test)]

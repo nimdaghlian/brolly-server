@@ -104,6 +104,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(brolly_domain::media::DEFAULT_POD_QUOTA_BYTES);
 
+    // A development switch (ADR 0023): the WebID fetcher may read plain
+    // `http://` documents from loopback and private addresses, so an agent
+    // served on the developer's machine can be linked. Loud, every start.
+    let local_webids = brolly_server::client_metadata::local_webids_from_env();
+    if local_webids {
+        tracing::warn!(
+            variable = brolly_server::client_metadata::LOCAL_WEBIDS_VAR,
+            "development only, never in production: WebID documents may be fetched over \
+             plain http and from loopback and private addresses"
+        );
+    }
+    let fetchers = brolly_server::client_metadata::Fetchers::new(local_webids)?;
+
     let state = brolly_server::AppState {
         limiter: std::sync::Arc::new(brolly_server::ratelimit::Limiter::new()),
         pool,
@@ -191,37 +204,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         plc_client,
         // The AppView proxy (stage 3, D): off unless both variables are set.
         appview: brolly_server::appview::AppView::from_env()?.map(std::sync::Arc::new),
-        // ATProto OAuth clients are identified by a URL serving their
-        // metadata. Fetched from public addresses only, validated, cached.
-        clients: std::sync::Arc::new(brolly_server::client_metadata::Fetcher::<
-            brolly_atproto::client_metadata::ClientMetadata,
-        >::new()?),
-        // A confidential client's key set (stage 2, F): the document a
-        // `jwks_uri` names, on the same hardened transport as the metadata.
-        client_jwks: std::sync::Arc::new(brolly_server::client_metadata::Fetcher::<
-            brolly_atproto::client_metadata::ClientJwks,
-        >::new()?),
-        // Solid-OIDC clients with a Client ID Document are identified by the
-        // document itself (spec 6, H3): the same hardened transport, asking
-        // for RDF instead of JSON.
-        solid_clients: std::sync::Arc::new(brolly_server::client_metadata::Fetcher::<
-            brolly_solid::client_documents::ClientIdDocument,
-        >::new()?),
-        // A foreign Solid-OIDC issuer's discovery document and key set
-        // (spec 6, H5): the same transport again, asking for JSON, cached
-        // per issuer — the remote path a token whose `iss` is not ours takes.
-        issuer_discovery: std::sync::Arc::new(brolly_server::client_metadata::Fetcher::<
-            brolly_solid::oidc::tokens::RemoteDiscovery,
-        >::new()?),
-        issuer_jwks: std::sync::Arc::new(brolly_server::client_metadata::Fetcher::<
-            brolly_solid::oidc::tokens::RemoteJwks,
-        >::new()?),
-        // A remote WebID's profile document (spec 6, H5): the dereference
-        // the issuer binding reads, asking for RDF like the Client ID
-        // Document fetch, cached per WebID.
-        webid_documents: std::sync::Arc::new(brolly_server::client_metadata::Fetcher::<
-            brolly_solid::webid_documents::WebIdDocument,
-        >::new()?),
+        // Every network fetch for a document a caller named — client
+        // metadata, key sets, issuer discovery, WebID documents — over the
+        // hardened transport, public HTTPS only. `local_webids` widens the
+        // WebID fetcher alone, for development (ADR 0023).
+        clients: std::sync::Arc::new(fetchers.clients),
+        client_jwks: std::sync::Arc::new(fetchers.client_jwks),
+        solid_clients: std::sync::Arc::new(fetchers.solid_clients),
+        issuer_discovery: std::sync::Arc::new(fetchers.issuer_discovery),
+        issuer_jwks: std::sync::Arc::new(fetchers.issuer_jwks),
+        webid_documents: std::sync::Arc::new(fetchers.webid_documents),
     };
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

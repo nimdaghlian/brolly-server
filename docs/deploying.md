@@ -73,6 +73,7 @@ repository heads, the PLC log.
 | `BROLLY_SIGNUP_URL` | no | — | `/register` redirects there, and the public `POST /api/accounts` is not mounted, whatever `BROLLY_PUBLIC_REGISTRATION` says. Accounts come from the service API. |
 | `BROLLY_ACCOUNT_HOME` | no | — | `/account/profile` and `/account/delete` redirect there. |
 | `BROLLY_SERVICE_TOKEN` | no | — | Mounts the service API under `/internal/v1/` for an app in front of the instance. At least 32 characters (`openssl rand -hex 32`); shorter stops the start. |
+| `BROLLY_DEV_LOCAL_WEBIDS` | no | off | **Development only, never in production.** `1` lets the WebID-document fetcher (and only it) read plain `http://` and reach loopback and private addresses, so an agent served on your machine can be linked. Logged as a warning on every start. See [running-locally.md](running-locally.md) and ADR 0023. |
 | `RUST_LOG` | no | `info` | JSON on stdout. |
 
 ### `BROLLY_BASE_DOMAIN` is effectively permanent
@@ -152,6 +153,7 @@ configured, the API does not exist (`404`).
 | `POST` | `/accounts/{username}/verify-password` | `{password}` | `204` | `401`; `429` past 10 attempts per username per 15 min |
 | `DELETE` | `/accounts/{username}` | — | `204` | `404` |
 | `POST` | `/password-resets` | `{email}` | `201 {resetUrl, expiresAt}`, or `204` for an unknown email or within five minutes of the last link | — |
+| `POST` | `/agents` | `{username, webId}` | `201 {username, webId, clientId, clientSecret}` | `409 {error: "username_taken" \| "webid_linked"}`, `422 {error: "validation", field, reason}`, `422 {error: "webid_unverified", reason}` |
 
 A reset link works once, for an hour, on `/reset` on the apex. brolly sends
 no mail; the front end emails the link. Setting a password ends every session

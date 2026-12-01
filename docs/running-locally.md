@@ -208,6 +208,39 @@ curl -s https://brolly.local/.well-known/openid-configuration
 curl -s -b /tmp/jar.txt https://alice.brolly.local/~/
 ```
 
+### An agent on your machine
+
+A Solid app's backend that uses `client_credentials` (ADR 0020) serves its
+own WebID document, and brolly fetches it when the WebID is linked and again
+on every request the agent makes. In production that fetch is public HTTPS
+only. A service on the host is neither: from inside OrbStack it is
+`http://host.orb.internal:PORT`, which resolves to `0.250.250.254` and a
+`fd07:…` address. Turn on the development switch for that one fetch:
+
+```yaml
+# docker-compose.override.yml, kept out of the repository
+services:
+  brolly:
+    environment:
+      BROLLY_DEV_LOCAL_WEBIDS: "1"
+      BROLLY_SERVICE_TOKEN: "<openssl rand -hex 32>"
+```
+
+The server logs `development only, never in production` on every start
+while it is on. It lets the WebID fetcher, and nothing else, read plain
+`http://` and reach loopback and private addresses (ADR 0023). The WebID's
+document must still name `solid:oidcIssuer <https://brolly.local>`. Then
+provision the agent through the service API:
+
+```fish
+curl -s -H "Authorization: Bearer $BROLLY_SERVICE_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"username":"graph-knower","webId":"http://host.orb.internal:4100/service#it"}' \
+  https://brolly.local/internal/v1/agents
+```
+
+`brolly-admin link-webid` reads the same variable from the container's
+environment.
+
 ---
 
 ## Operating it

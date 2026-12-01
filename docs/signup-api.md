@@ -153,6 +153,44 @@ we've sent a link") so the form doesn't reveal who has an account. A link
 works once, for an hour. Setting a new password ends all of the member's
 sessions, then sends them to `BROLLY_ACCOUNT_HOME` (or `/login`).
 
+### Provision an agent
+
+An agent is a service with its own WebID that reads and writes people's
+pods with its own credentials: the `client_credentials` grant (ADR 0020).
+One call creates its account, links its WebID and mints a credential pair,
+the same three steps as the console's Agents tab:
+
+```
+POST /internal/v1/agents
+{"username": "graph-knower", "webId": "https://knower.example.org/agent#it"}
+
+→ 201 {"username": "graph-knower", "webId": "https://knower.example.org/agent#it",
+       "clientId": "…", "clientSecret": "…"}
+→ 409 {"error": "username_taken" | "webid_linked"}
+→ 422 {"error": "validation", "field": "username" | "webId" | "body", "reason": "…"}
+→ 422 {"error": "webid_unverified", "reason": "…"}
+```
+
+Before anything is created, brolly fetches the WebID's document (as RDF,
+over HTTPS) and requires it to name this instance as
+`solid:oidcIssuer <https://id.example.org>` on the WebID itself. If it
+doesn't, or can't be fetched, the answer is `webid_unverified` and nothing
+is created. A WebID this instance hosts can't be linked (`validation`,
+`webId`).
+
+The secret is shown once, on this response (`Cache-Control: no-store`), and
+only its hash is stored. Every answer carries `no-store`. Exchange the pair
+at the token endpoint with `Authorization: Basic` (id and secret,
+URL-encoded, joined with `:`), a DPoP proof, and
+`grant_type=client_credentials&scope=webid`. brolly checks on every request
+that the WebID is still linked and that its document still names the
+issuer, so the agent's WebID document has to stay reachable. People grant
+the agent access by naming its WebID in their ACLs. To revoke it, unlink
+the WebID in the console.
+
+For an agent on your own machine, see `BROLLY_DEV_LOCAL_WEBIDS` in
+[running-locally.md](running-locally.md).
+
 ## 3. A minimal client
 
 StuccoID's whole integration is one server-side module. The core of it:

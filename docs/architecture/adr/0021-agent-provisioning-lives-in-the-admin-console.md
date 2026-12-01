@@ -2,7 +2,9 @@
 
 **Status:** Accepted (2026-11-16). Supersedes the "CLI-only linking" clause of
 [0020](0020-client-credentials-for-linked-webids.md) decision 3; every other
-clause of 0020 stands.
+clause of 0020 stands. The service API gained the same three steps as one
+call, `POST /internal/v1/agents`, in
+[0023](0023-local-agent-webids-and-agent-provisioning-in-the-service-api.md).
 
 ## Context
 

@@ -53,6 +53,7 @@ Keep them to a screen or two.
 | [0020](0020-client-credentials-for-linked-webids.md) | `client_credentials` for linked WebIDs — the CSS agent model | Accepted |
 | [0021](0021-agent-provisioning-lives-in-the-admin-console.md) | Agent provisioning lives in the admin console | Accepted |
 | [0022](0022-the-pod-is-the-core.md) | The pod is the core; protocols are interfaces | Accepted |
+| [0023](0023-local-agent-webids-and-agent-provisioning-in-the-service-api.md) | A development flag for local agent WebIDs, and agent provisioning in the service API | Accepted |
 
 ## When to write one
 

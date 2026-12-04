@@ -1219,3 +1219,92 @@ async fn a_pod_over_its_quota_refuses_a_file() {
     let (status, _) = public_get(&router, "/~/bt/a.png").await;
     assert_ne!(status, StatusCode::OK);
 }
+
+// --- files: GET /internal/v1/accounts/{username}/files/{*path} ----------------
+
+/// Status, `Content-Type`, raw bytes.
+async fn send_raw(
+    router: &axum::Router,
+    request: Request<Body>,
+) -> (StatusCode, Option<String>, Vec<u8>) {
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, content_type, bytes.to_vec())
+}
+
+fn get_file(path: &str, token: Option<&str>) -> Request<Body> {
+    file_call("GET", &format!("{FILES}/{path}"), None, b"", token, None)
+}
+
+#[tokio::test]
+async fn get_file_roundtrips_put() {
+    let (_db, _dir, router) = with_alice().await;
+    let payload = [0x89u8, b'P', b'N', b'G', 0, 255, 1, 2];
+    let (status, _, _) = send(&router, put_file("bt/x/a.png", "image/png", &payload)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, content_type, bytes) =
+        send_raw(&router, get_file("bt/x/a.png", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type.as_deref(), Some("image/png"));
+    assert_eq!(bytes, payload);
+
+    let (status, _, _) = send(
+        &router,
+        put_file("bt/x/f.json", "application/json", br#"{"a":1}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, content_type, bytes) =
+        send_raw(&router, get_file("bt/x/f.json", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type.as_deref(), Some("application/json"));
+    assert_eq!(bytes, br#"{"a":1}"#);
+}
+
+#[tokio::test]
+async fn get_file_missing_404() {
+    let (_db, _dir, router) = with_alice().await;
+    let (status, _, _) = send(&router, get_file("bt/nope.png", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send(
+        &router,
+        file_call(
+            "GET",
+            "/internal/v1/accounts/nobody/files/bt/a.png",
+            None,
+            b"",
+            Some(TOKEN),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn get_file_requires_service_token() {
+    let (_db, _dir, router) = with_alice().await;
+    let (status, _, _) = send(&router, put_file("bt/a.png", "image/png", b"x")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    for token in [None, Some("not-the-token")] {
+        let (status, _, _) = send(&router, get_file("bt/a.png", token)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
+    }
+}
+
+#[tokio::test]
+async fn get_file_refuses_acl_path() {
+    let (_db, _dir, router) = with_alice().await;
+    // The same path rules as PUT: the refusal is its 422 validation error.
+    for path in ["bt/x.acl", "bt/x.meta", "a.png", "bt/../a.png"] {
+        let (status, _, body) = send(&router, get_file(path, Some(TOKEN))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        assert_eq!(json(&body)["field"], "path", "{path}");
+    }
+}

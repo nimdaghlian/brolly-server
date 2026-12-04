@@ -54,7 +54,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route(
             "/internal/v1/accounts/{username}/files/{*path}",
-            put(put_file)
+            get(get_file)
+                .put(put_file)
                 .delete(delete_file)
                 .layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
         )
@@ -699,6 +700,49 @@ async fn undo(state: &AppState, user: &User) {
         .is_err()
     {
         tracing::error!(user = %user.id, "an agent account was left behind by a failed provisioning");
+    }
+}
+
+/// `GET /internal/v1/accounts/{username}/files/{*path}`
+///
+/// The member's own read, made by the service on their behalf: the same
+/// `read` an LDP `GET` goes through, as the member, so it answers with the
+/// stored bytes and the stored `Content-Type`.
+async fn get_file(
+    State(state): State<AppState>,
+    Path((username, path)): Path<(String, String)>,
+) -> Response {
+    let target = match file_target(&state, &username, &path).await {
+        Ok(target) => target,
+        Err(response) => return *response,
+    };
+    let (Ok(pod), blobs) = (
+        state.stores.pod(target.user.id),
+        state.stores.blobs(target.user.id).ok(),
+    ) else {
+        return server_error();
+    };
+    match brolly_solid::ldp::read(
+        &pod,
+        blobs.as_ref(),
+        &target.base,
+        &target.path,
+        &target.subject,
+        None,
+    ) {
+        Ok(outcome) => (
+            [(header::CONTENT_TYPE, outcome.media_type)],
+            outcome.body,
+        )
+            .into_response(),
+        Err(brolly_solid::ldp::LdpError::NotFound) => not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "service file read failed");
+            server_error()
+        }
+    }
+}
+
 /// `DELETE /internal/v1/accounts/{username}/files/{*path}`
 async fn delete_file(
     State(state): State<AppState>,

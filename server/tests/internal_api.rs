@@ -1498,3 +1498,35 @@ async fn get_file_on_container_lists_children() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn acl_put_rejects_invalid_turtle() {
+    let (_db, _dir, router) = with_alice().await;
+    let (status, _, _) = send(&router, put_file("bt/a.png", "image/png", b"x")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, body) = send(&router, put_acl("bt/a.png", Some(TOKEN), "<a> <b>")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let body = json(&body);
+    assert_eq!(body["error"], "validation");
+    assert_eq!(body["field"], "body");
+}
+
+#[tokio::test]
+async fn acl_put_rejects_wrong_content_type() {
+    let (_db, _dir, router) = with_alice().await;
+    let (status, _, _) = send(&router, put_file("bt/a.png", "image/png", b"x")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let request = file_call(
+        "PUT",
+        &format!("{ACLS}/bt/a.png"),
+        Some("application/json"),
+        b"{}",
+        Some(TOKEN),
+        None,
+    );
+    let (status, _, body) = send(&router, request).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let body = json(&body);
+    assert_eq!(body["error"], "validation");
+    assert_eq!(body["field"], "content_type");
+}

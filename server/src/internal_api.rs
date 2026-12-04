@@ -827,6 +827,14 @@ async fn put_acl(
     let Ok(pod) = state.stores.pod(target.user.id) else {
         return server_error();
     };
+    // `prepare` does not parse; `put_in` does, and reports a syntax error as a
+    // backend failure. Check here so bad Turtle is a 422, not a 500.
+    let iri = format!("{}{}.acl", target.base, target.path);
+    if brolly_domain::syntax::parse(&bytes, brolly_domain::syntax::ReadFormat::Turtle, &iri)
+        .is_err()
+    {
+        return validation("body", "The body must be valid Turtle.");
+    }
     let body = match brolly_solid::ldp::prepare(None, &bytes, "text/turtle") {
         Ok(body) => body,
         Err(_) => return validation("body", "The body must be valid Turtle."),

@@ -1089,12 +1089,7 @@ async fn file_paths_are_validated() {
 #[tokio::test]
 async fn file_types_and_sizes_are_limited() {
     let (_db, _dir, router) = with_alice().await;
-    for content_type in [
-        "text/html",
-        "application/x-sh",
-        "image/svg+xml",
-        "text/turtle",
-    ] {
+    for content_type in ["text/html", "application/x-sh", "image/svg+xml"] {
         let (status, _, body) = send(&router, put_file("bt/a.bin", content_type, b"x")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{content_type}");
         assert_eq!(json(&body)["field"], "content_type");
@@ -1529,4 +1524,57 @@ async fn acl_put_rejects_wrong_content_type() {
     let body = json(&body);
     assert_eq!(body["error"], "validation");
     assert_eq!(body["field"], "content_type");
+}
+
+#[tokio::test]
+async fn put_file_accepts_turtle_roundtrip() {
+    let (_db, _dir, router) = with_alice().await;
+    let ttl = "<https://alice.brolly.test/~/bt/groups/members> <http://example.org/p> \"v\" .\n";
+    let (status, _, body) = send(
+        &router,
+        put_file("bt/groups/members", "text/turtle", ttl.as_bytes()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, content_type, bytes) =
+        send_raw(&router, get_file("bt/groups/members", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        content_type
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("text/turtle"),
+        "{content_type:?}"
+    );
+    assert!(String::from_utf8(bytes).unwrap().contains("example.org/p"));
+
+    let mut request = get_file("bt/groups/members", Some(TOKEN));
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "application/n-triples".parse().unwrap());
+    let (status, content_type, bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        content_type
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("application/n-triples"),
+        "{content_type:?}"
+    );
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("<http://example.org/p> \"v\""), "{text}");
+}
+
+#[tokio::test]
+async fn put_file_rejects_invalid_turtle() {
+    let (_db, _dir, router) = with_alice().await;
+    let (status, _, body) = send(
+        &router,
+        put_file("bt/teasers/a.ttl", "text/turtle", b"<a> <b>"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let body = json(&body);
+    assert_eq!(body["error"], "validation");
+    assert_eq!(body["field"], "body");
 }

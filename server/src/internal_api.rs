@@ -502,13 +502,15 @@ async fn provision_agent(
 /// The most one file may hold: 10 MiB, over which the answer is `413`.
 const MAX_FILE_BYTES: usize = brolly_domain::media::MAX_UPLOAD_BYTES;
 
-/// The types the service may write: images, and JSON for the feed document.
+/// The types the service may write: images, JSON for the feed document, and
+/// Turtle for the pod's RDF records (stored as a document, not a blob).
 const FILE_TYPES: &[&str] = &[
     "image/jpeg",
     "image/png",
     "image/webp",
     "image/gif",
     "application/json",
+    "text/turtle",
 ];
 
 /// The container the service writes under, relative to the storage root.
@@ -642,6 +644,16 @@ async fn put_file(
     };
     if bytes.is_empty() {
         return validation("body", "The body cannot be empty.");
+    }
+    // `put_in` parses RDF and reports a syntax error as a backend failure.
+    // Check here so bad Turtle is a 422, not a 500.
+    if bare_type == "text/turtle" {
+        let iri = format!("{}{}", target.base, target.path);
+        if brolly_domain::syntax::parse(&bytes, brolly_domain::syntax::ReadFormat::Turtle, &iri)
+            .is_err()
+        {
+            return validation("body", "The body must be valid Turtle.");
+        }
     }
     if !crate::pod::within_quota(&state, &target.user, bytes.len()) {
         return (

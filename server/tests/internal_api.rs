@@ -1308,3 +1308,193 @@ async fn get_file_refuses_acl_path() {
         assert_eq!(json(&body)["field"], "path", "{path}");
     }
 }
+
+// --- ACL put: PUT /internal/v1/accounts/{username}/acl/{*path} ----------------
+
+const ACLS: &str = "/internal/v1/accounts/alice/acl";
+
+fn put_acl(path: &str, token: Option<&str>, body: &str) -> Request<Body> {
+    file_call(
+        "PUT",
+        &format!("{ACLS}/{path}"),
+        Some("text/turtle"),
+        body.as_bytes(),
+        token,
+        None,
+    )
+}
+
+fn owner_only_acl(target: &str, mode_target: &str) -> String {
+    format!(
+        "@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n\
+         <#owner> a acl:Authorization;\n\
+           acl:agent <https://alice.brolly.test/profile#me>;\n\
+           acl:accessTo <{target}>;\n\
+           acl:default <{mode_target}>;\n\
+           acl:mode acl:Read, acl:Write, acl:Control.\n"
+    )
+}
+
+#[tokio::test]
+async fn acl_put_gates_public_read() {
+    let (_db, _dir, router) = with_alice().await;
+    let (status, _, _) = send(&router, put_file("bt/a.png", "image/png", b"x")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = public_get(&router, "/~/bt/a.png").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let acl = owner_only_acl(
+        "https://alice.brolly.test/~/bt/a.png",
+        "https://alice.brolly.test/~/bt/a.png",
+    );
+    let (status, _, _) = send(&router, put_acl("bt/a.png", Some(TOKEN), &acl)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = public_get(&router, "/~/bt/a.png").await;
+    assert!(
+        status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+        "{status}"
+    );
+}
+
+#[tokio::test]
+async fn acl_put_on_container() {
+    let (db, _dir, router, stores) = harness_with_stores(Some(TOKEN)).await;
+    send(
+        &router,
+        call("POST", "/internal/v1/accounts", Some(alice())),
+    )
+    .await;
+    let id = db::find_by_username(&db.pool, "alice")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let (status, _, _) = send(&router, put_file("bt/d/a.png", "image/png", b"x")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let acl = owner_only_acl(
+        "https://alice.brolly.test/~/bt/d/",
+        "https://alice.brolly.test/~/bt/d/",
+    );
+    let (status, _, _) = send(&router, put_acl("bt/d/", Some(TOKEN), &acl)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let pod = stores.pod(id).unwrap();
+    let quads = acl_quads(&pod, "https://alice.brolly.test/~/bt/d/.acl");
+    assert!(
+        format!("{quads:?}").contains("acl#Control"),
+        "stored at <dir>/.acl: {quads:?}"
+    );
+    let (status, _) = public_get(&router, "/~/bt/d/a.png").await;
+    assert_ne!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn acl_put_missing_resource_404() {
+    let (_db, _dir, router) = with_alice().await;
+    let acl = owner_only_acl("https://alice.brolly.test/~/bt/nope.png", "x:y");
+    let (status, _, _) = send(&router, put_acl("bt/nope.png", Some(TOKEN), &acl)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn acl_put_on_missing_container_creates_it() {
+    let (db, _dir, router, stores) = harness_with_stores(Some(TOKEN)).await;
+    send(
+        &router,
+        call("POST", "/internal/v1/accounts", Some(alice())),
+    )
+    .await;
+    let id = db::find_by_username(&db.pool, "alice")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let acl = owner_only_acl(
+        "https://alice.brolly.test/~/bt/new/",
+        "https://alice.brolly.test/~/bt/new/",
+    );
+    let (status, _, _) = send(&router, put_acl("bt/new/", Some(TOKEN), &acl)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let pod = stores.pod(id).unwrap();
+    assert!(!acl_quads(&pod, "https://alice.brolly.test/~/bt/new/.acl").is_empty());
+    let (status, _, _) = send_raw(&router, get_file("bt/new/", Some(TOKEN))).await;
+    assert_eq!(status, StatusCode::OK, "the container exists now");
+}
+
+#[tokio::test]
+async fn acl_put_requires_service_token() {
+    let (_db, _dir, router) = with_alice().await;
+    let (status, _, _) = send(&router, put_file("bt/a.png", "image/png", b"x")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    for token in [None, Some("not-the-token")] {
+        let (status, _, _) = send(&router, put_acl("bt/a.png", token, "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
+    }
+}
+
+#[tokio::test]
+async fn acl_put_validates_path() {
+    let (_db, _dir, router) = with_alice().await;
+    for path in ["bt/a.png.acl", "a.png", "bt/../a.png", "bt//a.png"] {
+        let (status, _, body) = send(&router, put_acl(path, Some(TOKEN), "<a> <b> <c>.")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        assert_eq!(json(&body)["field"], "path", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn get_file_honors_accept_on_rdf() {
+    let (db, _dir, router, stores) = harness_with_stores(Some(TOKEN)).await;
+    send(
+        &router,
+        call("POST", "/internal/v1/accounts", Some(alice())),
+    )
+    .await;
+    let id = db::find_by_username(&db.pool, "alice")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    // The service writes only binaries; an RDF document comes from the pod.
+    let doc = "https://alice.brolly.test/~/bt/d.ttl";
+    let quad = oxigraph_model::Quad::new(
+        oxigraph_model::NamedNode::new_unchecked(doc),
+        oxigraph_model::NamedNode::new_unchecked("http://example.org/p"),
+        oxigraph_model::Literal::new_simple_literal("v"),
+        oxigraph_model::NamedNode::new_unchecked(doc),
+    );
+    stores
+        .pod(id)
+        .unwrap()
+        .write(|w| {
+            w.put(doc, brolly_store::resources::Content::Rdf(&[quad]))
+                .map(|_| ())
+        })
+        .unwrap();
+    let mut request = get_file("bt/d.ttl", Some(TOKEN));
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "application/n-triples".parse().unwrap());
+    let (status, content_type, bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(content_type.as_deref(), Some("application/n-triples"));
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("<http://example.org/p> \"v\""), "{text}");
+}
+
+#[tokio::test]
+async fn get_file_on_container_lists_children() {
+    let (_db, _dir, router) = with_alice().await;
+    let (status, _, _) = send(&router, put_file("bt/d/a.png", "image/png", b"x")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut request = get_file("bt/d/", Some(TOKEN));
+    request
+        .headers_mut()
+        .insert(header::ACCEPT, "application/n-triples".parse().unwrap());
+    let (status, _, bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(
+        text.contains("https://alice.brolly.test/~/bt/d/a.png"),
+        "{text}"
+    );
+}

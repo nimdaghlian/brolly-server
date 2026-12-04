@@ -60,6 +60,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
                 .layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
         )
         .route(
+            "/internal/v1/accounts/{username}/acl/{*path}",
+            put(put_acl).layer(DefaultBodyLimit::max(MAX_FILE_BYTES)),
+        )
+        .route(
             "/internal/v1/usernames/{username}",
             get(username_availability),
         )
@@ -512,14 +516,18 @@ const FILE_ROOT: &str = "bt/";
 
 /// Is `path` (relative to the storage root, no leading slash) one the service
 /// may write: under `bt/`, plain segments, no auxiliary resource, no container?
-fn valid_file_path(path: &str) -> Result<(), &'static str> {
+fn valid_file_path(path: &str, container_ok: bool) -> Result<(), &'static str> {
     if !path.starts_with(FILE_ROOT) {
         return Err("The path must start with bt/.");
     }
+    let mut named = path;
     if path.ends_with('/') {
-        return Err("The path must name a file, not a container.");
+        if !container_ok {
+            return Err("The path must name a file, not a container.");
+        }
+        named = &path[..path.len() - 1];
     }
-    for segment in path.split('/') {
+    for segment in named.split('/') {
         if segment.is_empty() {
             return Err("The path cannot contain an empty segment.");
         }
@@ -557,6 +565,16 @@ async fn file_target(
     username: &str,
     path: &str,
 ) -> Result<FileTarget, Box<Response>> {
+    target_for(state, username, path, false).await
+}
+
+/// [`file_target`], optionally accepting a container path (trailing slash).
+async fn target_for(
+    state: &AppState,
+    username: &str,
+    path: &str,
+    container_ok: bool,
+) -> Result<FileTarget, Box<Response>> {
     let user = match db::find_by_username(&state.pool, username).await {
         Ok(Some(user)) => user,
         Ok(None) => return Err(Box::new(not_found())),
@@ -565,7 +583,7 @@ async fn file_target(
             return Err(Box::new(server_error()));
         }
     };
-    if let Err(reason) = valid_file_path(path) {
+    if let Err(reason) = valid_file_path(path, container_ok) {
         return Err(Box::new(validation("path", reason)));
     }
     let subject = brolly_identity::Subject::local(
@@ -711,8 +729,10 @@ async fn undo(state: &AppState, user: &User) {
 async fn get_file(
     State(state): State<AppState>,
     Path((username, path)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    let target = match file_target(&state, &username, &path).await {
+    let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok());
+    let target = match target_for(&state, &username, &path, true).await {
         Ok(target) => target,
         Err(response) => return *response,
     };
@@ -728,13 +748,9 @@ async fn get_file(
         &target.base,
         &target.path,
         &target.subject,
-        None,
+        accept,
     ) {
-        Ok(outcome) => (
-            [(header::CONTENT_TYPE, outcome.media_type)],
-            outcome.body,
-        )
-            .into_response(),
+        Ok(outcome) => ([(header::CONTENT_TYPE, outcome.media_type)], outcome.body).into_response(),
         Err(brolly_solid::ldp::LdpError::NotFound) => not_found(),
         Err(e) => {
             tracing::error!(error = %e, "service file read failed");
@@ -766,6 +782,82 @@ async fn delete_file(
         Err(brolly_solid::ldp::LdpError::NotFound) => not_found(),
         Err(e) => {
             tracing::error!(error = %e, "service file delete failed");
+            server_error()
+        }
+    }
+}
+
+/// `PUT /internal/v1/accounts/{username}/acl/{*path}`
+///
+/// Stores the Turtle body as the auxiliary ACL of the resource the path names
+/// (`<file>.acl`, or `<container>/.acl` for a trailing slash), through the same
+/// `put_in` an LDP `PUT` of an ACL goes through. A missing file is `404`; a
+/// missing container is made first, as a write under it would.
+async fn put_acl(
+    State(state): State<AppState>,
+    Path((username, path)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let target = match target_for(&state, &username, &path, true).await {
+        Ok(target) => target,
+        Err(response) => return *response,
+    };
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if brolly_domain::syntax::media_type_of(content_type) != "text/turtle" {
+        return validation("content_type", "Content-Type must be text/turtle.");
+    }
+    let bytes = match body {
+        Ok(bytes) => bytes,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "error": "too_large", "max_bytes": MAX_FILE_BYTES })),
+            )
+                .into_response();
+        }
+        Err(rejection) => return validation("body", &rejection.body_text()),
+    };
+    if bytes.is_empty() {
+        return validation("body", "The body cannot be empty.");
+    }
+    let Ok(pod) = state.stores.pod(target.user.id) else {
+        return server_error();
+    };
+    let body = match brolly_solid::ldp::prepare(None, &bytes, "text/turtle") {
+        Ok(body) => body,
+        Err(_) => return validation("body", "The body must be valid Turtle."),
+    };
+    let is_container = path.ends_with('/');
+    let resource = format!("{}{}", target.base, target.path);
+    let acl_path = format!("{}.acl", target.path);
+    let stored = pod.write(|w| {
+        if w.meta(&resource)?.is_none() {
+            if !is_container {
+                return Ok(None);
+            }
+            w.put(&resource, Content::Container(&[]))?;
+        }
+        brolly_solid::ldp::put_in(
+            w,
+            &target.base,
+            &acl_path,
+            &target.subject,
+            &body,
+            &target.root,
+            &brolly_solid::conditional::Preconditions::NONE,
+        )
+        .map(Some)
+        .map_err(|e| StoreError::Backend(e.to_string()))
+    });
+    match stored {
+        Ok(Some(_)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "service ACL write failed");
             server_error()
         }
     }

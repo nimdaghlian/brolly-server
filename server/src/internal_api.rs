@@ -1,7 +1,7 @@
 //! The service API: what an app in front of the instance (`FrontEnd`) needs
 //! to run the account lifecycle — create, check a username, find by WebID,
-//! check a password, delete — and to provision an agent's WebID for the
-//! `client_credentials` grant (ADR 0023).
+//! check a password, delete, sign a just-made account in (ADR 0024) — and to
+//! provision an agent's WebID for the `client_credentials` grant (ADR 0023).
 //!
 //! Under `/internal/v1/`, not `/api/`, which the Mastodon catch-all owns.
 //! Apex-only (ADR 0009), and mounted only when `BROLLY_SERVICE_TOKEN` is set.
@@ -37,6 +37,11 @@ use brolly_solid::oidc::store as solid_store;
 const RESET_TTL: time::Duration = time::Duration::hours(1);
 const RESET_COOLDOWN: time::Duration = time::Duration::minutes(5);
 
+/// How long a sign-in link works, and how new its account must be (ADR 0024):
+/// the link is the first login of an account the front end just made.
+const SIGN_IN_TTL: time::Duration = time::Duration::minutes(1);
+const SIGN_IN_MAX_ACCOUNT_AGE: time::Duration = time::Duration::minutes(15);
+
 /// The routes, guarded. Mounted by `app()` only when a token is configured.
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
@@ -52,6 +57,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route(
             "/internal/v1/usernames/{username}",
             get(username_availability),
+        )
+        .route(
+            "/internal/v1/accounts/{username}/sign-in-links",
+            post(issue_sign_in_link),
         )
         .route("/internal/v1/password-resets", post(issue_password_reset))
         .route("/internal/v1/agents", post(create_agent))
@@ -346,6 +355,117 @@ async fn issue_password_reset(
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             tracing::error!(error = %e, user = %user.id, "minting a reset link failed");
+            server_error()
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct SignInRequest {
+    /// Where the browser goes once signed in: an absolute `http(s)` URL (the
+    /// front end's own page, which then starts its login) or a path here.
+    next: Option<String>,
+}
+
+/// A sign-in link's `next`: a path on this host, or an absolute `http(s)` URL
+/// with no credentials in it. The front end names it, holding the token.
+fn sign_in_next(next: &str) -> Result<String, &'static str> {
+    if next.len() > 2048 {
+        return Err("next is too long.");
+    }
+    if next.starts_with('/') && !next.starts_with("//") {
+        return if next.chars().any(|c| c.is_ascii_control() || c == '\\') {
+            Err("next must be a path on this instance or an http(s) URL.")
+        } else {
+            Ok(next.to_string())
+        };
+    }
+    match url::Url::parse(next) {
+        Ok(url)
+            if matches!(url.scheme(), "https" | "http")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.host().is_some() =>
+        {
+            Ok(url.into())
+        }
+        _ => Err("next must be a path on this instance or an http(s) URL."),
+    }
+}
+
+/// `POST /internal/v1/accounts/{username}/sign-in-links`
+///
+/// A one-minute, single-use link that signs a just-made account in (ADR 0024):
+/// the front end creates the account, mints this, and sends the browser to it,
+/// so the member's first login needs no second password. Only for an account
+/// made in the last fifteen minutes (`409 account_not_new` otherwise): the
+/// service token makes accounts, and this keeps it from becoming a way into
+/// anyone's established one.
+async fn issue_sign_in_link(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    // The body is optional: none at all means no `next`.
+    let body = if body.iter().all(u8::is_ascii_whitespace) {
+        SignInRequest::default()
+    } else {
+        match serde_json::from_slice::<SignInRequest>(&body) {
+            Ok(body) => body,
+            Err(e) => return validation("body", &e.to_string()),
+        }
+    };
+    let next = match body.next.as_deref().map(sign_in_next).transpose() {
+        Ok(next) => next,
+        Err(reason) => return validation("next", reason),
+    };
+    let user = match db::find_by_username(&state.pool, &username).await {
+        Ok(Some(user)) if user.status == "active" => user,
+        Ok(_) => return not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "account lookup failed for a sign-in link");
+            return server_error();
+        }
+    };
+    match db::issue_sign_in_link(
+        &state.pool,
+        user.id,
+        next.as_deref(),
+        SIGN_IN_TTL,
+        SIGN_IN_MAX_ACCOUNT_AGE,
+    )
+    .await
+    {
+        Ok(Some((token, expires_at))) => {
+            let mut link = match url::Url::parse(&format!("https://{}/sign-in", state.base_domain))
+            {
+                Ok(url) => url,
+                Err(e) => {
+                    tracing::error!(error = %e, "the sign-in URL does not parse");
+                    return server_error();
+                }
+            };
+            link.query_pairs_mut().append_pair("token", &token);
+            let expires_at = expires_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default();
+            (
+                StatusCode::CREATED,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({ "signInUrl": link.as_str(), "expiresAt": expires_at })),
+            )
+                .into_response()
+        }
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "account_not_new",
+                "reason": "Sign-in links are only for an account made in the last fifteen minutes."
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, user = %user.id, "minting a sign-in link failed");
             server_error()
         }
     }

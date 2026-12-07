@@ -525,6 +525,197 @@ async fn a_reset_link_is_minted_for_a_member_and_nobody_else() {
     assert_eq!(json(&body)["field"], "body");
 }
 
+// --- sign-in links (ADR 0024) -----------------------------------------------
+
+/// Status, `Location`, the session `Set-Cookie` (name=value), body.
+async fn send_with_cookie(
+    router: &axum::Router,
+    request: Request<Body>,
+) -> (StatusCode, Option<String>, Option<String>, String) {
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let header_value = |name| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let location = header_value(header::LOCATION);
+    let cookie =
+        header_value(header::SET_COOKIE).and_then(|c| c.split(';').next().map(str::to_string));
+    let body = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())
+        .to_string();
+    (status, location, cookie, body)
+}
+
+fn get_with(path: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut request = Request::builder().uri(path);
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    request.body(Body::empty()).unwrap()
+}
+
+/// The link's path and query (`/sign-in?token=…`), from the API's answer.
+fn link_path(body: &str) -> String {
+    let body = json(body);
+    let url = body["signInUrl"].as_str().expect("signInUrl");
+    assert!(
+        url.starts_with("https://brolly.test/sign-in?token="),
+        "{url}"
+    );
+    assert!(
+        body["expiresAt"].as_str().is_some_and(|t| t.contains('T')),
+        "{body}"
+    );
+    url.trim_start_matches("https://brolly.test").to_string()
+}
+
+#[tokio::test]
+async fn a_sign_in_link_signs_a_new_account_in_once_and_goes_on_to_next() {
+    let (_db, _dir, router) = harness(Some(TOKEN)).await;
+    send(
+        &router,
+        call("POST", "/internal/v1/accounts", Some(alice())),
+    )
+    .await;
+
+    let response = router
+        .clone()
+        .oneshot(call(
+            "POST",
+            "/internal/v1/accounts/alice/sign-in-links",
+            Some(r#"{"next":"https://app.example/signup?continue=1"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let body = String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())
+        .to_string();
+    let path = link_path(&body);
+
+    // The link starts a session and goes on to `next`.
+    let (status, location, cookie, _) = send_with_cookie(&router, get_with(&path, None)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        location.as_deref(),
+        Some("https://app.example/signup?continue=1")
+    );
+    let cookie = cookie.expect("a session cookie");
+    assert!(
+        cookie.starts_with(brolly_identity::extract::SESSION_COOKIE),
+        "{cookie}"
+    );
+    // The session is alice's.
+    let (status, _, _, body) = send_with_cookie(&router, get_with("/account", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("alice"), "{body}");
+
+    // Once only: then it's the login form, with a 410 and no session.
+    let (status, _, cookie, body) = send_with_cookie(&router, get_with(&path, None)).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(cookie.is_none(), "{cookie:?}");
+    assert!(body.contains("name=\"password\""), "{body}");
+    let (status, _, _, _) =
+        send_with_cookie(&router, get_with("/sign-in?token=not-a-token", None)).await;
+    assert_eq!(status, StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn a_sign_in_link_without_next_goes_to_the_dashboard() {
+    let (_db, _dir, router) = harness(Some(TOKEN)).await;
+    send(
+        &router,
+        call("POST", "/internal/v1/accounts", Some(alice())),
+    )
+    .await;
+    let (status, _, body) = send(
+        &router,
+        call("POST", "/internal/v1/accounts/alice/sign-in-links", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, location, _, _) =
+        send_with_cookie(&router, get_with(&link_path(&body), None)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(location.as_deref(), Some("/account"));
+}
+
+#[tokio::test]
+async fn sign_in_links_are_refused_for_nobody_a_bad_next_or_an_old_account() {
+    let (db, _dir, router) = harness(Some(TOKEN)).await;
+    send(
+        &router,
+        call("POST", "/internal/v1/accounts", Some(alice())),
+    )
+    .await;
+
+    let (status, _, body) = send(
+        &router,
+        call("POST", "/internal/v1/accounts/nobody/sign-in-links", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    for next in [
+        "javascript:alert(1)",
+        "//evil.example/x",
+        "https://user:pass@evil.example/",
+        "ftp://evil.example/",
+    ] {
+        let (status, _, body) = send(
+            &router,
+            call(
+                "POST",
+                "/internal/v1/accounts/alice/sign-in-links",
+                Some(&format!(r#"{{"next":{}}}"#, serde_json::json!(next))),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{next}: {body}");
+        assert_eq!(json(&body)["field"], "next", "{next}");
+    }
+
+    // Without the token, nothing.
+    let (status, _, _) = send(
+        &router,
+        call_as(
+            "POST",
+            "/internal/v1/accounts/alice/sign-in-links",
+            None,
+            None,
+            None,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // An account older than the limit gets none: the query checks its age.
+    let alice = db::find_by_username(&db.pool, "alice")
+        .await
+        .unwrap()
+        .unwrap();
+    let none = db::issue_sign_in_link(
+        &db.pool,
+        alice.id,
+        None,
+        time::Duration::minutes(1),
+        time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert!(none.is_none(), "an account made before the cut-off");
+}
+
 // --- agents (ADR 0023) -------------------------------------------------------
 
 const ISSUER: &str = "https://brolly.test";

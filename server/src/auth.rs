@@ -216,6 +216,28 @@ fn register_page<'a>(
 #[derive(Deserialize, Default)]
 pub struct Next {
     next: Option<String>,
+    /// The OIDC `login_hint` an authorize request carried here: the username
+    /// the client expects to see logged in. Only ever a prefill — see
+    /// `usable_hint`.
+    login_hint: Option<String>,
+}
+
+/// A `login_hint` worth putting in the username box, or nothing.
+///
+/// The hint is attacker-suppliable (anyone can craft the link) and lands in
+/// an input's `value`, so it is held to the username rules rather than
+/// trusted: trimmed and lowercased the way the login lookup normalises a
+/// typed name, then it must pass `validate_username`. Anything else — an
+/// email, a WebID, a handle with dots — is dropped rather than refused: the
+/// hint is a courtesy, and a visitor with an odd one still gets a working,
+/// empty form. The ATProto path has to *enforce* its hint; this one only
+/// suggests.
+fn usable_hint(hint: Option<&str>) -> String {
+    let hint = hint.unwrap_or("").trim().to_lowercase();
+    match validate_username(&hint) {
+        Ok(()) => hint,
+        Err(_) => String::new(),
+    }
 }
 
 /// `GET /login`
@@ -232,7 +254,12 @@ pub async fn login_form(
         return Redirect::to("/account").into_response();
     }
     let action = login_action(query.next.as_deref());
-    render(&login_page(&state, None, "", &action))
+    render(&login_page(
+        &state,
+        None,
+        &usable_hint(query.login_hint.as_deref()),
+        &action,
+    ))
 }
 
 /// `GET /` on the apex.

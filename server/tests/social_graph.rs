@@ -240,6 +240,30 @@ impl Harness {
         .unwrap()
     }
 
+    /// The `Authorization` value and `DPoP` proof for a request to `url` as
+    /// `webid`: a fresh token our issuer minted, and a proof bound to it.
+    fn solid_headers(&self, webid: &str, method: &str, url: &str) -> (String, String) {
+        let token = self.solid_token(webid);
+        let proof = dpop_proof(
+            &client_key(),
+            method,
+            url,
+            Some(&B64.encode(Sha256::digest(token.as_bytes()))),
+        );
+        (format!("DPoP {token}"), proof)
+    }
+
+    /// Send a request through the router, reading the body as JSON when it is.
+    async fn send(&self, request: Request<Body>) -> (StatusCode, Value, axum::http::HeaderMap) {
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into()));
+        (status, value, headers)
+    }
+
     /// Call the Mastodon API on the apex as `username`, with a Solid token and its proof.
     async fn api(
         &self,
@@ -248,20 +272,18 @@ impl Harness {
         username: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value, axum::http::HeaderMap) {
-        let token = self.solid_token(&brolly_identity::webid::webid(username, BASE));
+        // The proof's `htu` carries no query (RFC 9449 §4.3).
         let path = path_and_query.split('?').next().unwrap();
-        let url = format!("https://{BASE}{path}");
-        let proof = dpop_proof(
-            &client_key(),
+        let (authorization, proof) = self.solid_headers(
+            &brolly_identity::webid::webid(username, BASE),
             method,
-            &url,
-            Some(&B64.encode(Sha256::digest(token.as_bytes()))),
+            &format!("https://{BASE}{path}"),
         );
         let mut request = Request::builder()
             .method(method)
             .uri(path_and_query)
             .header(header::HOST, BASE)
-            .header(header::AUTHORIZATION, format!("DPoP {token}"))
+            .header(header::AUTHORIZATION, authorization)
             .header("dpop", proof);
         let body = match body {
             Some(json) => {
@@ -270,18 +292,7 @@ impl Harness {
             }
             None => Body::empty(),
         };
-        let response = self
-            .router
-            .clone()
-            .oneshot(request.body(body).unwrap())
-            .await
-            .unwrap();
-        let status = response.status();
-        let headers = response.headers().clone();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let value = serde_json::from_slice(&bytes)
-            .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into()));
-        (status, value, headers)
+        self.send(request.body(body).unwrap()).await
     }
 
     fn account_id(&self, username: &str) -> String {
@@ -303,7 +314,7 @@ impl Harness {
 }
 
 #[tokio::test]
-async fn the_harness_signs_alice_in_with_a_solid_session() {
+async fn the_harness_publishes_with_a_browser_session() {
     let h = harness().await;
     let (status, body) = h
         .publish(
@@ -351,23 +362,133 @@ async fn a_solid_token_without_its_proof_is_refused() {
 #[tokio::test]
 async fn a_solid_token_for_a_webid_we_do_not_host_is_refused() {
     let h = harness().await;
-    let token = h.solid_token("https://elsewhere.example/carol#me");
+    let (authorization, proof) = h.solid_headers(
+        "https://elsewhere.example/carol#me",
+        "GET",
+        &format!("https://{BASE}/api/v1/accounts/verify_credentials"),
+    );
+    let (status, _, headers) = h
+        .send(apex_get(
+            "/api/v1/accounts/verify_credentials",
+            &authorization,
+            &proof,
+        ))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "only a local member may act socially"
+    );
+    assert_challenge(&headers, "invalid_token");
+}
+
+/// A GET on the apex with the given `Authorization` and `DPoP` headers.
+fn apex_get(path: &str, authorization: &str, proof: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(header::HOST, BASE)
+        .header(header::AUTHORIZATION, authorization)
+        .header("dpop", proof)
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// The response challenges for a DPoP credential, naming `error`, as the pod
+/// does (H3).
+fn assert_challenge(headers: &axum::http::HeaderMap, error: &str) {
+    let challenge = headers
+        .get(header::WWW_AUTHENTICATE)
+        .expect("a challenge")
+        .to_str()
+        .unwrap();
+    assert!(challenge.starts_with("DPoP "), "{challenge}");
+    assert!(
+        challenge.contains(&format!("error=\"{error}\"")),
+        "{challenge}"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_solid_token_gets_a_dpop_challenge() {
+    let h = harness().await;
     let url = format!("https://{BASE}/api/v1/accounts/verify_credentials");
+    let token = "not-a-token";
     let proof = dpop_proof(
         &client_key(),
         "GET",
         &url,
         Some(&B64.encode(Sha256::digest(token.as_bytes()))),
     );
-    let response = h
-        .router
+    let (status, _, headers) = h
+        .send(apex_get(
+            "/api/v1/accounts/verify_credentials",
+            &format!("DPoP {token}"),
+            &proof,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_challenge(&headers, "invalid_token");
+}
+
+#[tokio::test]
+async fn a_proof_for_another_request_gets_a_proof_challenge() {
+    let h = harness().await;
+    let alice = brolly_identity::webid::webid("alice", BASE);
+    let path = "/api/v1/accounts/verify_credentials";
+
+    // Another URL (`htu`).
+    let (authorization, proof) = h.solid_headers(
+        &alice,
+        "GET",
+        &format!("https://{BASE}/api/v1/timelines/home"),
+    );
+    let (status, _, headers) = h.send(apex_get(path, &authorization, &proof)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_challenge(&headers, "invalid_dpop_proof");
+
+    // Another method (`htm`).
+    let (authorization, proof) = h.solid_headers(&alice, "POST", &format!("https://{BASE}{path}"));
+    let (status, _, headers) = h.send(apex_get(path, &authorization, &proof)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_challenge(&headers, "invalid_dpop_proof");
+}
+
+#[tokio::test]
+async fn a_linked_webid_is_not_a_member_on_the_social_surface() {
+    const AGENT: &str = "https://pushbroom.example/agent#it";
+    let h = harness().await;
+    brolly_solid::oidc::store::link_webid(&h.db.pool, h.ids["bob"], AGENT)
+        .await
+        .unwrap();
+    // The agent's own document names this issuer, so its token verifies.
+    let turtle = format!(
+        "@prefix solid: <http://www.w3.org/ns/solid/terms#>.\n\
+         <{AGENT}> solid:oidcIssuer <https://{BASE}> ."
+    );
+    let document = brolly_solid::webid_documents::parse(
+        &url::Url::parse(AGENT).unwrap(),
+        "text/turtle",
+        turtle.as_bytes(),
+    )
+    .unwrap();
+    let mut state = h.state.clone();
+    state.webid_documents = std::sync::Arc::new(
+        brolly_server::client_metadata::StaticDocuments::default().with(AGENT, document),
+    );
+    let router = app(state, "server/static");
+
+    // It is a verified agent on the pod: alice's public profile reads.
+    let profile = format!("https://alice.{BASE}/profile");
+    let (authorization, proof) = h.solid_headers(AGENT, "GET", &profile);
+    let response = router
         .clone()
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri("/api/v1/accounts/verify_credentials")
-                .header(header::HOST, BASE)
-                .header(header::AUTHORIZATION, format!("DPoP {token}"))
+                .uri("/profile")
+                .header(header::HOST, format!("alice.{BASE}"))
+                .header(header::AUTHORIZATION, authorization)
                 .header("dpop", proof)
                 .body(Body::empty())
                 .unwrap(),
@@ -376,9 +497,44 @@ async fn a_solid_token_for_a_webid_we_do_not_host_is_refused() {
         .unwrap();
     assert_eq!(
         response.status(),
-        StatusCode::UNAUTHORIZED,
-        "only a local member may act socially"
+        StatusCode::OK,
+        "the linked token verifies"
     );
+
+    // But it holds no account here, so the social surface refuses it.
+    let path = "/api/v1/accounts/verify_credentials";
+    let (authorization, proof) = h.solid_headers(AGENT, "GET", &format!("https://{BASE}{path}"));
+    let response = router
+        .clone()
+        .oneshot(apex_get(path, &authorization, &proof))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_challenge(response.headers(), "invalid_token");
+}
+
+#[tokio::test]
+async fn a_solid_session_posts_a_status() {
+    let h = harness().await;
+    let (status, body, _) = h
+        .api(
+            "POST",
+            "/api/v1/statuses",
+            "alice",
+            Some(json!({"status": "hi", "visibility": "public"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["account"]["username"], "alice", "{body}");
+}
+
+#[tokio::test]
+async fn the_proof_ignores_the_query_string() {
+    let h = harness().await;
+    let (status, body, _) = h
+        .api("GET", "/api/v1/timelines/home?limit=1", "alice", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 impl Harness {
@@ -389,37 +545,25 @@ impl Harness {
         as_user: &str,
         activity: &Value,
     ) -> (StatusCode, Value) {
-        let token = self.solid_token(&brolly_identity::webid::webid(as_user, BASE));
-        let url = format!("https://{username}.{BASE}/outbox");
-        let proof = dpop_proof(
-            &client_key(),
+        let (authorization, proof) = self.solid_headers(
+            &brolly_identity::webid::webid(as_user, BASE),
             "POST",
-            &url,
-            Some(&B64.encode(Sha256::digest(token.as_bytes()))),
+            &format!("https://{username}.{BASE}/outbox"),
         );
-        let response = self
-            .router
-            .clone()
-            .oneshot(
+        let (status, body, _) = self
+            .send(
                 Request::builder()
                     .method("POST")
                     .uri("/outbox")
                     .header(header::HOST, format!("{username}.{BASE}"))
                     .header(header::CONTENT_TYPE, "application/activity+json")
-                    .header(header::AUTHORIZATION, format!("DPoP {token}"))
+                    .header(header::AUTHORIZATION, authorization)
                     .header("dpop", proof)
                     .body(Body::from(activity.to_string()))
                     .unwrap(),
             )
-            .await
-            .unwrap();
-        let status = response.status();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (
-            status,
-            serde_json::from_slice(&bytes)
-                .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into())),
-        )
+            .await;
+        (status, body)
     }
 }
 
@@ -443,4 +587,73 @@ async fn a_solid_session_cannot_publish_to_someone_elses_outbox() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_mastodon_bearer_token_cannot_publish_to_the_outbox() {
+    let h = harness().await;
+    let app = brolly_mastodon::oauth::register_app(
+        &h.db.pool,
+        "Phanpy",
+        &["https://app.example/cb".into()],
+        "read write follow",
+        None,
+    )
+    .await
+    .unwrap();
+    let token = brolly_mastodon::oauth::issue_token(
+        &h.db.pool,
+        &app.app.client_id,
+        h.ids["alice"],
+        "read write follow",
+    )
+    .await
+    .unwrap();
+    let (status, _, _) = h
+        .send(
+            Request::builder()
+                .method("POST")
+                .uri("/outbox")
+                .header(header::HOST, format!("alice.{BASE}"))
+                .header(header::CONTENT_TYPE, "application/activity+json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({"type": "Note", "content": "hi"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_bad_solid_token_is_not_downgraded_to_the_session_cookie() {
+    let h = harness().await;
+    let cookie = h.login("alice").await;
+    let url = format!("https://alice.{BASE}/outbox");
+    let token = "not-a-token";
+    let proof = dpop_proof(
+        &client_key(),
+        "POST",
+        &url,
+        Some(&B64.encode(Sha256::digest(token.as_bytes()))),
+    );
+    let (status, _, headers) = h
+        .send(
+            Request::builder()
+                .method("POST")
+                .uri("/outbox")
+                .header(header::HOST, format!("alice.{BASE}"))
+                .header(header::CONTENT_TYPE, "application/activity+json")
+                .header(header::COOKIE, cookie)
+                .header(header::AUTHORIZATION, format!("DPoP {token}"))
+                .header("dpop", proof)
+                .body(Body::from(
+                    json!({"type": "Note", "content": "hi"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_challenge(&headers, "invalid_token");
 }

@@ -200,8 +200,10 @@ pub async fn publish(
         return (StatusCode::NOT_FOUND, "no such outbox").into_response();
     };
 
-    let Some(caller) = publisher(&state, &headers, &method, &username).await else {
-        return (StatusCode::UNAUTHORIZED, "log in to publish").into_response();
+    let caller = match publisher(&state, &headers, &method, &username).await {
+        Ok(Some(caller)) => caller,
+        Ok(None) => return (StatusCode::UNAUTHORIZED, "log in to publish").into_response(),
+        Err(refused) => return refused,
     };
     // The outbox publishes *as* its owner, so the caller has to be them.
     if caller.username != username {
@@ -244,30 +246,30 @@ pub async fn publish(
 }
 
 /// Who is publishing: a Solid session's local member (BR1), or the browser
-/// session as before. A presented `Authorization` header is never downgraded
-/// to the cookie.
+/// session as before. `None` is no credential at all.
+///
+/// A presented `Authorization` header is never downgraded to the cookie: if
+/// it does not verify as a local member's Solid session, the answer is the
+/// pod's own — a DPoP challenge naming what failed, or a 500 when the
+/// failure was ours (H2).
 async fn publisher(
     state: &AppState,
     headers: &HeaderMap,
     method: &Method,
     username: &str,
-) -> Option<User> {
+) -> Result<Option<User>, Response> {
     if !headers.contains_key(header::AUTHORIZATION) {
-        return session_user(state, headers).await;
+        return Ok(session_user(state, headers).await);
     }
     // The proof's `htu` is the outbox as the instance names it, as
     // `pod.rs` builds its URLs, not the raw Host (which may carry a port).
     let url = format!("https://{username}.{}/outbox", state.base_domain);
-    let caller = crate::pod::subject_for(state, headers, method, &url)
+    crate::pod::solid_member(state, headers, method, &url)
         .await
-        .ok()?;
-    if caller.subject.via != brolly_identity::Via::SolidDpop {
-        return None;
-    }
-    let user = db::find_by_id(&state.pool, caller.subject.user_id?)
-        .await
-        .ok()??;
-    user.is_active().then_some(user)
+        .map(Some)
+        .map_err(|refused| {
+            crate::pod::unauthorized(refused, &format!("https://{}", state.base_domain))
+        })
 }
 
 /// Publish an activity: store the author's copy, then fan out.

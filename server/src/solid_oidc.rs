@@ -236,6 +236,9 @@ pub struct AuthorizeParams {
     /// all, `login` forces the login page. Matched on exact values; any other
     /// value — or none at all — is today's behaviour.
     prompt: Option<String>,
+    /// The OIDC `login_hint`: who the client expects to log in. Only carried
+    /// to the login page as a username prefill; `/login` validates it.
+    login_hint: Option<String>,
 }
 
 /// Rebuild the query string, so the login redirect can send the member back to
@@ -439,9 +442,14 @@ pub async fn authorize(
         _ => {
             // Send them to log in, and back to this exact request afterwards.
             let next = authorize_target(&params);
-            let query: String = form_urlencoded::Serializer::new(String::new())
-                .append_pair("next", &next)
-                .finish();
+            let mut query = form_urlencoded::Serializer::new(String::new());
+            query.append_pair("next", &next);
+            // Carried beside `next`, not inside it: the hint is for the login
+            // form, and the page it returns to has no use for it.
+            if let Some(hint) = params.login_hint.as_deref() {
+                query.append_pair("login_hint", hint);
+            }
+            let query = query.finish();
             return Redirect::to(&format!("/login?{query}")).into_response();
         }
     };
@@ -1216,6 +1224,7 @@ mod tests {
             code_challenge_method: Some("S256".into()),
             dpop_jkt: None,
             prompt: Some("login".into()),
+            login_hint: None,
         };
         let target = authorize_target(&params);
         assert!(target.starts_with("/oauth/solid/authorize?"));

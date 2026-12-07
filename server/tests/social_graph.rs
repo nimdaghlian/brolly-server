@@ -380,3 +380,67 @@ async fn a_solid_token_for_a_webid_we_do_not_host_is_refused() {
         "only a local member may act socially"
     );
 }
+
+impl Harness {
+    /// POST to a member's outbox with a Solid session.
+    async fn publish_solid(
+        &self,
+        username: &str,
+        as_user: &str,
+        activity: &Value,
+    ) -> (StatusCode, Value) {
+        let token = self.solid_token(&brolly_identity::webid::webid(as_user, BASE));
+        let url = format!("https://{username}.{BASE}/outbox");
+        let proof = dpop_proof(
+            &client_key(),
+            "POST",
+            &url,
+            Some(&B64.encode(Sha256::digest(token.as_bytes()))),
+        );
+        let response = self
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/outbox")
+                    .header(header::HOST, format!("{username}.{BASE}"))
+                    .header(header::CONTENT_TYPE, "application/activity+json")
+                    .header(header::AUTHORIZATION, format!("DPoP {token}"))
+                    .header("dpop", proof)
+                    .body(Body::from(activity.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes)
+                .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into())),
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_solid_session_publishes_to_its_own_outbox() {
+    let h = harness().await;
+    let (status, body) = h
+        .publish_solid("alice", "alice", &json!({"type": "Note", "content": "hi"}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn a_solid_session_cannot_publish_to_someone_elses_outbox() {
+    let h = harness().await;
+    let (status, _) = h
+        .publish_solid(
+            "alice",
+            "mallory",
+            &json!({"type": "Note", "content": "hi"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

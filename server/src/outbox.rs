@@ -12,7 +12,7 @@
 //! 0014 for what that costs against D12 and why it was accepted.
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use brolly_activitypub::follows;
 use brolly_activitypub::processor::{self, ProcessError};
@@ -189,6 +189,7 @@ fn authored(activity: &Value, base: &str) -> Result<(), Refusal> {
 pub async fn publish(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
     body: axum::body::Bytes,
 ) -> Response {
     let host = headers
@@ -199,7 +200,7 @@ pub async fn publish(
         return (StatusCode::NOT_FOUND, "no such outbox").into_response();
     };
 
-    let Some(caller) = session_user(&state, &headers).await else {
+    let Some(caller) = publisher(&state, &headers, &method, &username).await else {
         return (StatusCode::UNAUTHORIZED, "log in to publish").into_response();
     };
     // The outbox publishes *as* its owner, so the caller has to be them.
@@ -240,6 +241,33 @@ pub async fn publish(
         }
         Err(DeliverError::Failed) => server_error(),
     }
+}
+
+/// Who is publishing: a Solid session's local member (BR1), or the browser
+/// session as before. A presented `Authorization` header is never downgraded
+/// to the cookie.
+async fn publisher(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    username: &str,
+) -> Option<User> {
+    if !headers.contains_key(header::AUTHORIZATION) {
+        return session_user(state, headers).await;
+    }
+    // The proof's `htu` is the outbox as the instance names it, as
+    // `pod.rs` builds its URLs, not the raw Host (which may carry a port).
+    let url = format!("https://{username}.{}/outbox", state.base_domain);
+    let caller = crate::pod::subject_for(state, headers, method, &url)
+        .await
+        .ok()?;
+    if caller.subject.via != brolly_identity::Via::SolidDpop {
+        return None;
+    }
+    let user = db::find_by_id(&state.pool, caller.subject.user_id?)
+        .await
+        .ok()??;
+    user.is_active().then_some(user)
 }
 
 /// Publish an activity: store the author's copy, then fan out.

@@ -17,6 +17,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use brolly_activitypub::follows::{self, Role};
 use brolly_identity::db::{self, User};
 use brolly_identity::{Via, extract, webid};
 use brolly_mastodon::oauth::Grant;
@@ -1229,7 +1230,7 @@ pub async fn follow_requests(
 
     let actor = webid::actor(&user.username, &state.base_domain);
     // Bound before the loop, so no read of the pod is held across its awaits.
-    let pending = brolly_activitypub::follows::pending(&pod.read_store(), &actor);
+    let pending = follows::pending(&pod.read_store(), &actor);
     let mut accounts = Vec::new();
     for follower in pending {
         if let Some(author) = local_author(&state, &follower).await {
@@ -1269,17 +1270,26 @@ async fn resolve_request(
     let follower = webid::actor(&requester.username, &state.base_domain);
 
     // Only a *pending* request can be resolved. Approving something nobody
-    // asked for would manufacture a follower.
-    if !brolly_activitypub::follows::pending(&pod.read_store(), &actor).contains(&follower) {
+    // asked for would manufacture a follower. The edge carries the request's
+    // Follow, which the follower edge it becomes keeps.
+    let Some(pending) = follows::edge(&pod.read_store(), &actor, Role::Pending, &follower) else {
         return not_found();
-    }
-
+    };
+    // Both halves in one write: a request left pending *and* followed shows
+    // up twice, and one that is neither has silently vanished.
     let outcome = pod.write(|w| {
+        follows::drop(w, &actor, Role::Pending, &follower)?;
         if approve {
-            brolly_activitypub::follows::approve(w, &follower, &actor)
-        } else {
-            brolly_activitypub::follows::reject(w, &follower, &actor)
+            follows::put(
+                w,
+                &actor,
+                Role::Follower,
+                &follower,
+                &crate::outbox::edge_now(),
+                pending.via.as_deref(),
+            )?;
         }
+        Ok(())
     });
     if let Err(e) = outcome {
         tracing::error!(error = %e, "resolving a follow request failed");

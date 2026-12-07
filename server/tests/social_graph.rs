@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use brolly_activitypub::follows::{self, Role};
 use brolly_identity::db;
 use brolly_server::{AppState, app};
 use brolly_store::StoreManager;
@@ -656,4 +657,34 @@ async fn a_bad_solid_token_is_not_downgraded_to_the_session_cookie() {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_challenge(&headers, "invalid_token");
+}
+
+// --- BR5: follows are dated edges -------------------------------------------
+
+#[tokio::test]
+async fn a_follow_is_recorded_only_by_the_member_it_names() {
+    let h = harness().await;
+    let cookie = h.login("alice").await;
+    h.publish(
+        "bob",
+        &h.login("bob").await,
+        &json!({"type": "Follow", "object": actor("alice")}),
+    )
+    .await;
+    // Bob follows alice, so alice's Follow of mallory reaches bob as well.
+    h.publish(
+        "alice",
+        &cookie,
+        &json!({"type": "Follow", "object": actor("mallory")}),
+    )
+    .await;
+    assert!(
+        follows::edges(
+            &h.pod("bob").read_store(),
+            &actor("mallory"),
+            Role::Follower
+        )
+        .is_empty(),
+        "bob's pod must not record a follow of mallory"
+    );
 }

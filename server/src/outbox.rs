@@ -14,7 +14,7 @@
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use brolly_activitypub::follows;
+use brolly_activitypub::follows::{self, Role};
 use brolly_activitypub::processor::{self, ProcessError};
 use brolly_domain::vocab;
 use brolly_identity::db::{self, User};
@@ -105,6 +105,18 @@ fn now() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
+}
+
+/// When a follow edge begins (BR5): UTC, nine fraction digits, fixed width,
+/// so edges sort newest-first as plain text. `now()` trims trailing zeros,
+/// which is right for what it stamps and wrong for sorting.
+pub(crate) fn edge_now() -> String {
+    const EDGE_FORMAT: &[time::format_description::BorrowedFormatItem<'static>] = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+    );
+    time::OffsetDateTime::now_utc()
+        .format(EDGE_FORMAT)
+        .unwrap_or_else(|_| now())
 }
 
 /// Why [`deliver`] refused an activity. Each is the caller's fault, so each is
@@ -358,7 +370,16 @@ pub async fn deliver(
     if activity["type"] == "Follow"
         && let Some(target) = activity["object"].as_str()
     {
-        let _ = author_pod.write(|w| follows::record_following(w, actor, target));
+        let _ = author_pod.write(|w| {
+            follows::put(
+                w,
+                actor,
+                Role::Following,
+                target,
+                &edge_now(),
+                activity["id"].as_str(),
+            )
+        });
     }
 
     // Bound before the loop, so no read of the pod is held across its awaits.
@@ -642,20 +663,33 @@ async fn deliver_locally(
     // came through `outbox::deliver` with an actor the server set. Revisit when
     // federation is enabled (ADR 0016): an inbound Follow's `actor` must be
     // verified before it is recorded as a follower.
+    //
+    // Only the member the Follow names records it. A Follow also reaches the
+    // author's followers (`recipients`), and each of them used to record it in
+    // their own pod, under the followee's graph.
     if activity["type"] == "Follow"
         && let Some(target) = activity["object"].as_str()
         && let Some(follower) = activity["actor"].as_str()
+        && target == webid::actor(&user.username, &state.base_domain)
     {
         let webid = webid::webid(&user.username, &state.base_domain);
         let document = webid::profile_document(&user.username, &state.base_domain);
         // The lock is read in the same write that records the follow, so the
         // two can't disagree.
         let _ = pod.write(|w| {
-            if brolly_solid::profile::read(&*w, &webid, &document).locked {
-                follows::record_request(w, follower, target)
+            let role = if brolly_solid::profile::read(&*w, &webid, &document).locked {
+                Role::Pending
             } else {
-                follows::record(w, follower, target)
-            }
+                Role::Follower
+            };
+            follows::put(
+                w,
+                target,
+                role,
+                follower,
+                &edge_now(),
+                activity["id"].as_str(),
+            )
         });
     }
 

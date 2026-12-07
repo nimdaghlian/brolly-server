@@ -13,7 +13,7 @@
 //! exactly the kind of claim that stops being true.
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -60,26 +60,71 @@ fn wrong_host(state: &AppState, headers: &HeaderMap) -> bool {
     extract::subdomain_user(host_of(headers), &state.base_domain).is_some()
 }
 
-/// Resolve a bearer token to the member holding it.
+/// What a verified Solid session may do here: everything a Mastodon app
+/// granted every scope could (ADR 0025). One sign-in is the decision; a
+/// narrower grant would make the member log in twice for the same account.
+const SOLID_SCOPES: &str = "read write follow push";
+/// Stands in for the Mastodon app a bearer grant names.
+const SOLID_CLIENT: &str = "solid-oidc";
+
+/// Resolve the request's credential to the member holding it.
+///
+/// A Mastodon bearer token, as before; or a DPoP-bound Solid-OIDC token with
+/// its proof, verified by `pod::subject_for`, for a **local, active member**
+/// only. A linked or foreign WebID verifies there as a remote subject with no
+/// account here, and is refused: the social surface acts *as* an account.
 ///
 /// Credential parsing goes through `identity::extract` — the only place in the
 /// workspace permitted to read an `Authorization` header, enforced by
 /// `tests/architecture.rs`.
-async fn authenticated(state: &AppState, headers: &HeaderMap) -> Option<(User, Grant)> {
+async fn authenticated(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+) -> Option<(User, Grant)> {
     let authorization = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok());
-    let credential = extract::credential(authorization, None)?;
+    match extract::credential(authorization, None)? {
+        brolly_identity::Credential::Bearer(token) => {
+            let grant = oauth::verify_token(&state.pool, &token).await.ok()??;
+            let user = db::find_by_id(&state.pool, grant.user_id).await.ok()??;
+            user.is_active().then_some((user, grant))
+        }
+        brolly_identity::Credential::Dpop { .. } => solid_member(state, headers, method, uri).await,
+        brolly_identity::Credential::Session(_) => None,
+    }
+}
 
-    let brolly_identity::Credential::Bearer(token) = credential else {
-        // A DPoP-bound Solid token presented here is not a Mastodon token, and
-        // honouring it without its proof would make the binding decorative.
+/// A verified Solid session's member, with the grant ADR 0025 gives it.
+async fn solid_member(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+) -> Option<(User, Grant)> {
+    // The proof's `htu` is the apex URL without its query (RFC 9449 §4.3):
+    // the Client API is apex-only (`wrong_host`).
+    let url = format!("https://{}{}", state.base_domain, uri.path());
+    let caller = crate::pod::subject_for(state, headers, method, &url)
+        .await
+        .ok()?;
+    if caller.subject.via != brolly_identity::Via::SolidDpop {
         return None;
-    };
-
-    let grant = oauth::verify_token(&state.pool, &token).await.ok()??;
-    let user = db::find_by_id(&state.pool, grant.user_id).await.ok()??;
-    user.is_active().then_some((user, grant))
+    }
+    let user_id = caller.subject.user_id?;
+    let user = db::find_by_id(&state.pool, user_id).await.ok()??;
+    user.is_active().then(|| {
+        (
+            user,
+            Grant {
+                user_id,
+                client_id: SOLID_CLIENT.to_string(),
+                scopes: SOLID_SCOPES.to_string(),
+            },
+        )
+    })
 }
 
 /// Build the `Author` the translation layer needs.
@@ -181,11 +226,16 @@ pub async fn instance_v2(State(state): State<AppState>, headers: HeaderMap) -> R
 
 // --- accounts ------------------------------------------------------------------
 
-pub async fn verify_credentials(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn verify_credentials(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    let Some((user, _)) = authenticated(&state, &headers).await else {
+    let Some((user, _)) = authenticated(&state, &headers, &method, &uri).await else {
         return unauthorized();
     };
     let author = author_for(&state, &user).await;
@@ -245,12 +295,17 @@ fn repeated(query: Option<&str>, name: &str) -> Vec<String> {
 pub async fn relationships(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    if authenticated(&state, &headers).await.is_none() {
+    if authenticated(&state, &headers, &method, &uri)
+        .await
+        .is_none()
+    {
         return unauthorized();
     }
 
@@ -298,12 +353,14 @@ fn page_limit(requested: Option<usize>) -> usize {
 pub async fn home_timeline(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     Query(query): Query<TimelineQuery>,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    let Some((user, grant)) = authenticated(&state, &headers).await else {
+    let Some((user, grant)) = authenticated(&state, &headers, &method, &uri).await else {
         return unauthorized();
     };
     if !oauth::has_scope(&grant.scopes, "read:statuses") {
@@ -471,7 +528,12 @@ fn subject_for(state: &AppState, user: &User, grant: &Grant) -> brolly_identity:
         user.did_plc.clone().unwrap_or_default(),
         webid::webid(&user.username, &state.base_domain),
         brolly_identity::Scope::parse(&grant.scopes),
-        brolly_identity::Via::MastodonBearer,
+        // Say what the grant came from, so the audit trail stays true.
+        if grant.client_id == SOLID_CLIENT {
+            brolly_identity::Via::SolidDpop
+        } else {
+            brolly_identity::Via::MastodonBearer
+        },
     )
 }
 
@@ -506,12 +568,14 @@ fn over_limit(e: &axum::extract::multipart::MultipartError) -> Option<Response> 
 pub async fn upload_media(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     mut multipart: axum::extract::Multipart,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    let Some((user, grant)) = authenticated(&state, &headers).await else {
+    let Some((user, grant)) = authenticated(&state, &headers, &method, &uri).await else {
         return unauthorized();
     };
     if !oauth::has_scope(&grant.scopes, "write:media") {
@@ -729,13 +793,15 @@ fn media(pod: &Pod, iri: &str) -> Result<Option<Media>, StoreError> {
 pub async fn update_media(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    let Some((user, grant)) = authenticated(&state, &headers).await else {
+    let Some((user, grant)) = authenticated(&state, &headers, &method, &uri).await else {
         return unauthorized();
     };
     if !oauth::has_scope(&grant.scopes, "write:media") {
@@ -805,12 +871,14 @@ pub async fn update_media(
 pub async fn get_media(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     Path(id): Path<String>,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    let Some((user, _)) = authenticated(&state, &headers).await else {
+    let Some((user, _)) = authenticated(&state, &headers, &method, &uri).await else {
         return unauthorized();
     };
     let Some((local_id, owner)) = status_id::decode(&id) else {
@@ -855,12 +923,14 @@ pub struct StatusForm {
 pub async fn create_status(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     body: axum::body::Bytes,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    let Some((user, grant)) = authenticated(&state, &headers).await else {
+    let Some((user, grant)) = authenticated(&state, &headers, &method, &uri).await else {
         return unauthorized();
     };
     if !oauth::has_scope(&grant.scopes, "write:statuses") {
@@ -997,12 +1067,14 @@ pub async fn create_status(
 pub async fn delete_status(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     Path(id): Path<String>,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    let Some((user, grant)) = authenticated(&state, &headers).await else {
+    let Some((user, grant)) = authenticated(&state, &headers, &method, &uri).await else {
         return unauthorized();
     };
     if !oauth::has_scope(&grant.scopes, "write:statuses") {
@@ -1079,12 +1151,14 @@ pub struct CredentialsUpdate {
 pub async fn update_credentials(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     body: axum::body::Bytes,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    let Some((user, grant)) = authenticated(&state, &headers).await else {
+    let Some((user, grant)) = authenticated(&state, &headers, &method, &uri).await else {
         return unauthorized();
     };
     if !oauth::has_scope(&grant.scopes, "write:accounts") {
@@ -1139,11 +1213,16 @@ pub async fn update_credentials(
 }
 
 /// `GET /api/v1/follow_requests`
-pub async fn follow_requests(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn follow_requests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    let Some((user, _)) = authenticated(&state, &headers).await else {
+    let Some((user, _)) = authenticated(&state, &headers, &method, &uri).await else {
         return unauthorized();
     };
     let Ok(pod) = state.stores.pod(user.id) else {
@@ -1166,10 +1245,12 @@ pub async fn follow_requests(State(state): State<AppState>, headers: HeaderMap) 
 async fn resolve_request(
     state: &AppState,
     headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
     id: &str,
     approve: bool,
 ) -> Response {
-    let Some((user, grant)) = authenticated(state, headers).await else {
+    let Some((user, grant)) = authenticated(state, headers, method, uri).await else {
         return unauthorized();
     };
     if !oauth::has_scope(&grant.scopes, "write:follows") {
@@ -1227,23 +1308,27 @@ async fn resolve_request(
 pub async fn authorize_follow(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     Path(id): Path<String>,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    resolve_request(&state, &headers, &id, true).await
+    resolve_request(&state, &headers, &method, &uri, &id, true).await
 }
 
 pub async fn reject_follow(
     State(state): State<AppState>,
     headers: HeaderMap,
+    method: Method,
+    uri: Uri,
     Path(id): Path<String>,
 ) -> Response {
     if wrong_host(&state, &headers) {
         return not_found();
     }
-    resolve_request(&state, &headers, &id, false).await
+    resolve_request(&state, &headers, &method, &uri, &id, false).await
 }
 
 // --- stubs and the catch-all -----------------------------------------------------
@@ -1311,11 +1396,17 @@ pub fn routes(max_upload_bytes: usize) -> Router<AppState> {
         router = router.route(
             path,
             get(
-                move |State(state): State<AppState>, headers: HeaderMap| async move {
+                move |State(state): State<AppState>,
+                      headers: HeaderMap,
+                      method: Method,
+                      uri: Uri| async move {
                     if wrong_host(&state, &headers) {
                         return not_found();
                     }
-                    if authenticated(&state, &headers).await.is_none() {
+                    if authenticated(&state, &headers, &method, &uri)
+                        .await
+                        .is_none()
+                    {
                         return unauthorized();
                     }
                     stub(body)

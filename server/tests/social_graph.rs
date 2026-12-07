@@ -314,3 +314,69 @@ async fn the_harness_signs_alice_in_with_a_solid_session() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
+
+// --- BR1: one sign-in -------------------------------------------------------
+
+#[tokio::test]
+async fn a_solid_session_works_on_the_mastodon_api() {
+    let h = harness().await;
+    let (status, body, _) = h
+        .api("GET", "/api/v1/accounts/verify_credentials", "alice", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["username"], "alice");
+}
+
+#[tokio::test]
+async fn a_solid_token_without_its_proof_is_refused() {
+    let h = harness().await;
+    let token = h.solid_token(&brolly_identity::webid::webid("alice", BASE));
+    let response = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/accounts/verify_credentials")
+                .header(header::HOST, BASE)
+                .header(header::AUTHORIZATION, format!("DPoP {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_solid_token_for_a_webid_we_do_not_host_is_refused() {
+    let h = harness().await;
+    let token = h.solid_token("https://elsewhere.example/carol#me");
+    let url = format!("https://{BASE}/api/v1/accounts/verify_credentials");
+    let proof = dpop_proof(
+        &client_key(),
+        "GET",
+        &url,
+        Some(&B64.encode(Sha256::digest(token.as_bytes()))),
+    );
+    let response = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/accounts/verify_credentials")
+                .header(header::HOST, BASE)
+                .header(header::AUTHORIZATION, format!("DPoP {token}"))
+                .header("dpop", proof)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "only a local member may act socially"
+    );
+}
